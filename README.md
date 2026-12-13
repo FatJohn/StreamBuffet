@@ -1,25 +1,87 @@
-# StreamGrid 本機執行
-讀者：前端開發與測試人員
-型別：接入指南
+# StreamGrid
 
-使用 Node.js 26.15.0 和 pnpm 12.21.0，在專案根目錄執行以下指令。安裝套件與瀏覽器需備妥快取或網路。開站與測試不需要後端、API Key 或影音平台帳號。
+讀者：自架者、前端開發與測試人員
+型別：入口
+
+StreamGrid 是可部署到靜態主機的 React/Vite 網站。建置產物位於 `dist/`，不需要後端、API Key 或自有網域；部署平台仍需要各自的帳號與寫入權限。
+
+## 本機建置與預覽
+
+在乾淨 checkout 的專案根目錄執行：
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm dev
+pnpm build
 ```
 
-在瀏覽器開啟 Vite 印出的網址。畫面會顯示 StreamGrid、預設配置與「尚未加入串流」。按 Ctrl+C 停止開發伺服器。
+`pnpm build` 先執行 TypeScript 檢查，再將可部署的靜態檔案輸出到 `dist/`。Vite preview 將 `dist/` 掛在根路徑，預覽建置結果：
 
-## 建置與測試
+```sh
+pnpm exec vite preview --host 127.0.0.1 --port 4173
+```
+
+檢查根路徑與帶 hash 的入口：
+
+- 根路徑：`http://127.0.0.1:4173/`
+- 帶 hash 的根路徑：`http://127.0.0.1:4173/#share`
+
+`pnpm test` 執行單元測試。`pnpm test:e2e` 會重建產物，分別以根路徑與 `/StreamGrid/` 啟動 preview 並檢查首頁。
+
+若本機尚未安裝 Playwright 瀏覽器，先執行 `pnpm exec playwright install chromium`。部署完成後，再以平台網址檢查 `/`、`/StreamGrid/`、`/#share` 與 `/StreamGrid/#share`。帶 hash 的檢查只確認靜態入口可載入且資源沒有 404，不代表分享配置還原功能已完成。
+
+## 發佈路徑
+
+同一份 `dist/` 可放在主機根路徑或 GitHub Pages 的專案子路徑。專案的 `base: './'` 會產生相對資源 URL；四個入口已實測（2026-12-13，macOS arm64）。
+
+| 平台 | 網址形狀 | 發佈內容 | 公開路徑 |
+| --- | --- | --- | --- |
+| Cloudflare Pages | `https://<project>.pages.dev/` | `dist/` | `/` |
+| GitHub Pages 專案網站 | `https://<owner>.github.io/<repository>/` | `gh-pages` 分支根目錄放 `dist/` 內容 | `/<repository>/` |
+
+## Cloudflare Pages
+
+使用 dashboard 的 Direct Upload 可上傳已建置的 `dist/`，不需要 Wrangler 或 API token。
+
+1. 執行本頁的安裝與 `pnpm build` 指令。
+2. 開啟 Cloudflare dashboard 的 Workers & Pages，選擇 **Create application → Get started → Drag and drop your files**。
+3. 輸入 project name，拖曳 `dist/`，選擇 **Deploy site**。
+4. 更新網站時，在同一個 Pages project 選擇 **Create a new deployment**，上傳新的 `dist/`，再選擇 **Save and Deploy**。
+
+網站會從 `https://<project>.pages.dev/` 提供。這份流程不需要自有網域；Cloudflare 帳號登入與 project 權限仍是必要條件。操作細節見 [Cloudflare Pages Direct Upload 官方文件](https://developers.cloudflare.com/pages/get-started/direct-upload/)。
+
+Vite 專案的輸出目錄可核對 [Cloudflare Pages build configuration 官方文件](https://developers.cloudflare.com/pages/configuration/build-configuration/)。
+
+## GitHub Pages
+
+先用一次性 `gh-pages` CLI 將本機建置的 `dist/` 發佈到 `gh-pages` 分支：
 
 ```sh
 pnpm build
-pnpm test
-pnpm exec playwright install chromium
-pnpm test:e2e
+pnpm dlx gh-pages -d dist -b gh-pages --nojekyll
 ```
 
-- `pnpm build` 執行 TypeScript 檢查，再將靜態檔案輸出到 `dist/`。
-- `pnpm test` 以 Vitest 和播放器替身檢查換位及重開配置的狀態。
-- `pnpm test:e2e` 重新建置，用 Chromium 開啟同一份產物的 `/` 與 `/StreamGrid/`。
+這個指令使用本機 `origin` 的 Git 認證建立或更新 `gh-pages`；不需要 API Key，也不會把 CLI 寫入 `package.json`。
+
+在 GitHub repository 開啟 **Settings → Pages**。將 **Source** 設為 **Deploy from a branch**，選 `gh-pages` 與 `/(root)`，再選擇 **Save**。
+
+GitHub Pages 會以 `https://<owner>.github.io/<repository>/` 提供專案網站；`--nojekyll` 讓 `dist/` 直接作為靜態檔案發佈。
+
+步驟細節見 [GitHub Pages 設定 publishing source 官方文件](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site) 與 [`gh-pages` CLI 文件](https://github.com/tschaub/gh-pages)。若 repository 使用者或組織網站位於網域根路徑，仍可使用同一份產物。
+
+## 避免額外注入分析碼
+
+這個 repository 不加入分析套件、追蹤 script 或外部 CDN；部署前應保留這個條件。
+
+- Cloudflare Pages 的 **Metrics → Web Analytics** 保持關閉。Cloudflare Pages 在啟用後會於下一次部署自動加入 JavaScript snippet；請依 [Cloudflare Web Analytics 官方文件](https://developers.cloudflare.com/pages/how-to/web-analytics/) 檢查設定。
+- GitHub Pages 只發佈 `gh-pages` 根目錄的靜態檔案；不要在 `dist/` 或發佈分支加入第三方分析 `<script>`。
+- 建置後可用 `rg -n -i 'analytics|beacon|__cfBeacon|googletagmanager|plausible|umami' dist index.html` 檢查來源與產物；瀏覽器 Network 面板也應只看到本站的 HTML、CSS 與 JavaScript。
+- 若選定主機提供內建流量統計，先核實其收集項目、保存期限與公開政策，再同步更新隱私政策與同意介面；不要把主機政策當成已核實的聯絡或保存資料。
+
+## 發佈前必做
+
+[首次使用條款與隱私政策草稿](docs/first-use.md) 的繁中與英文 P6 仍是公開聯絡方式待補。發佈前必須：
+
+- 在兩語 P6 填入同一個真實、可公開使用的維護者聯絡方式。
+- 同步更新首次同意介面、政策入口與任何顯示聯絡方式的文案；本 README 不宣稱這些介面已完成。
+- 依選定主機的公開政策與帳戶設定，核實 P1 所述的存取紀錄項目、保存期限與流量統計方式。
+- 重新檢查部署網址的根路徑或專案子路徑、帶 hash 的入口、靜態資源狀態碼，以及分析碼設定。
