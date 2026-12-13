@@ -4,6 +4,7 @@ import {
   changeLayout,
   createGridStore,
   getStreamCount,
+  removeStreamAtSlot,
   type Configuration,
 } from '../src/store'
 import { createFakePlayer } from './fakePlayer'
@@ -120,4 +121,25 @@ test('不同網址解析出的同一影片不會新增第二格', () => {
 
   const duplicate = addStreamToConfig(first.config, 'dQw4w9WgXcQ', '重複', 1)
   expect(duplicate).toEqual({ config: first.config, changed: false, error: 'duplicate' })
+})
+
+test('移除串流只清除指定格位與對應的保存項目', () => {
+  const first = { id: 'stream-first', videoId: 'abcdefghijk', name: '第一路' }
+  const second = { id: 'stream-second', videoId: 'lmnopqrstuv', name: '第二路' }
+  const config: Configuration = {
+    id: 'grid', version: 1, name: '客廳',
+    layout: { rows: 1, columns: 2 },
+    slots: [first.id, second.id], streams: { [first.id]: first, [second.id]: second },
+    primarySlot: 0,
+    overflow: [{ streamId: second.id, originalSlot: 3 }],
+  }
+
+  const result = removeStreamAtSlot(config, 0)
+
+  expect(result.changed).toBe(true)
+  if (!result.changed) return
+  expect(result.config.slots).toEqual([null, second.id])
+  expect(result.config.streams).toEqual({ [second.id]: second })
+  expect(result.config.primarySlot).toBeNull()
+  expect(result.config.overflow).toEqual([{ streamId: second.id, originalSlot: 3 }])
 })

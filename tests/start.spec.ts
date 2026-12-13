@@ -1,10 +1,94 @@
 import { expect, test, type Page } from '@playwright/test'
 import { preview } from 'vite'
 
+declare global {
+  interface Window {
+    __streamGridFakePlayers?: Array<{
+      options: { playerVars: Record<string, number | string> }
+      muted: boolean
+      volume: number
+      destroyed: boolean
+    }>
+  }
+}
+
 async function acceptConsent(page: Page, language: 'zh-Hant' | 'en' = 'zh-Hant') {
   await page.getByTestId('language-select').selectOption(language)
   await page.getByRole('button', { name: language === 'en' ? 'Agree and continue' : '同意並繼續' }).click()
   await expect(page.getByTestId('workspace')).toBeVisible()
+}
+
+async function mockYouTubeIframeApi(page: Page) {
+  await page.addInitScript(() => {
+    type FakeOptions = {
+      videoId: string
+      playerVars: Record<string, number | string>
+      events: {
+        onReady(event: { target: FakePlayer }): void
+        onStateChange(event: { data: number }): void
+        onError(event: { data: number }): void
+      }
+    }
+
+    class FakePlayer {
+      readonly options: FakeOptions
+      readonly element: HTMLElement
+      readonly iframe: HTMLIFrameElement
+      muted = false
+      volume = 100
+      destroyed = false
+
+      constructor(element: HTMLElement, options: FakeOptions) {
+        this.element = element
+        this.options = options
+        const iframe = document.createElement('iframe')
+        iframe.title = 'YouTube player'
+        iframe.dataset.testid = 'fake-youtube-frame'
+        this.iframe = iframe
+        element.replaceWith(iframe)
+        const state = window as Window & { __streamGridFakePlayers?: FakePlayer[] }
+        state.__streamGridFakePlayers ??= []
+        state.__streamGridFakePlayers.push(this)
+        queueMicrotask(() => options.events.onReady({ target: this }))
+      }
+
+      mute() {
+        this.muted = true
+      }
+
+      unMute() {
+        this.muted = false
+      }
+
+      setVolume(volume: number) {
+        this.volume = volume
+      }
+
+      playVideo() {
+        this.options.events.onStateChange({ data: 1 })
+      }
+
+      pauseVideo() {
+        this.options.events.onStateChange({ data: 2 })
+      }
+
+      emitState(state: number) {
+        this.options.events.onStateChange({ data: state })
+      }
+
+      emitError(code: number) {
+        this.options.events.onError({ data: code })
+      }
+
+      destroy() {
+        this.destroyed = true
+        this.iframe.remove()
+      }
+    }
+
+    const state = window as Window & { YT?: { Player: typeof FakePlayer } }
+    state.YT = { Player: FakePlayer }
+  })
 }
 
 for (const base of ['/', '/StreamGrid/']) {
@@ -70,6 +154,7 @@ for (const base of ['/', '/StreamGrid/']) {
 }
 
 test('逐格輸入網址、判重並在縮放時保留原位置', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
   const server = await preview({
     configFile: false,
     base: '/',
@@ -134,6 +219,7 @@ test('逐格輸入網址、判重並在縮放時保留原位置', async ({ page 
 })
 
 test('自動排列加入第七路時只顯示一次效能提醒', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
   const server = await preview({
     configFile: false,
     base: '/',
@@ -160,6 +246,126 @@ test('自動排列加入第七路時只顯示一次效能提醒', async ({ page 
     await page.getByTestId('performance-warning').getByRole('button', { name: '關閉提醒' }).click()
     await expect(page.getByTestId('performance-warning')).toHaveCount(0)
     await expect(page.getByText('已加入 7 路')).toBeVisible()
+  } finally {
+    await server.close()
+  }
+})
+
+test('播放器以穩定串流識別管理，替換與移除只處理對應實例', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue()
+      return route.abort()
+    })
+    await page.goto(url)
+    await acceptConsent(page)
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    const secondSlot = page.getByTestId('grid-slot-2')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect(firstSlot.getByTestId('player-host-1')).toBeVisible()
+    await expect(firstSlot.getByTestId('player-host-1').locator('iframe')).toBeVisible()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(1)
+    expect(await page.evaluate(() => {
+      const player = window.__streamGridFakePlayers?.[0]
+      return player ? { vars: player.options.playerVars, muted: player.muted, volume: player.volume } : null
+    })).toEqual({
+      vars: expect.objectContaining({ autoplay: 0, controls: 1, playsinline: 1 }),
+      muted: true,
+      volume: 0,
+    })
+
+    await firstSlot.getByLabel('名稱').fill('改名不重建')
+    await firstSlot.getByRole('button', { name: '更新這格' }).click()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(1)
+
+    await secondSlot.getByLabel('YouTube 網址').fill('https://youtu.be/aaaaaaaaaaa')
+    await secondSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(2)
+
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/bbbbbbbbbbb')
+    await firstSlot.getByRole('button', { name: '更新這格' }).click()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(3)
+    await expect(firstSlot.getByTestId('player-host-1').locator('iframe')).toBeVisible()
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.destroyed))).toEqual([true, false, false])
+
+    await firstSlot.getByRole('button', { name: '移除' }).click()
+    await expect(firstSlot.getByLabel('YouTube 網址')).toBeVisible()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.destroyed))).toEqual([true, false, true])
+    await expect(secondSlot.getByTestId('player-host-2')).toBeVisible()
+  } finally {
+    await server.close()
+  }
+})
+
+test('等待、結束與錯誤只影響原格，禁止嵌入可前往 YouTube', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue()
+      return route.abort()
+    })
+    await page.goto(url)
+    await acceptConsent(page)
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    const secondSlot = page.getByTestId('grid-slot-2')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await secondSlot.getByLabel('YouTube 網址').fill('https://youtu.be/aaaaaaaaaaa')
+    await secondSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(2)
+
+    await page.evaluate(() => {
+      const player = window.__streamGridFakePlayers?.[0] as unknown as { emitState(state: number): void }
+      player.emitState(3)
+    })
+    await expect(firstSlot).toContainText('載入中')
+    await expect(secondSlot).toContainText('等待你使用播放器控制項')
+
+    await page.evaluate(() => {
+      const player = window.__streamGridFakePlayers?.[0] as unknown as { emitState(state: number): void }
+      player.emitState(0)
+    })
+    await expect(firstSlot).toContainText('已結束')
+    await expect(firstSlot).toHaveCount(1)
+
+    await page.evaluate(() => {
+      const player = window.__streamGridFakePlayers?.[0] as unknown as { emitError(code: number): void }
+      player.emitError(100)
+    })
+    await expect(firstSlot).toContainText('播放器載入失敗')
+    await firstSlot.getByRole('button', { name: '重試載入' }).click()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(3)
+    await expect(firstSlot.getByTestId('player-host-1').locator('iframe')).toBeVisible()
+
+    await page.evaluate(() => {
+      const player = window.__streamGridFakePlayers?.[2] as unknown as { emitError(code: number): void }
+      player.emitError(150)
+    })
+    await expect(firstSlot).toContainText('禁止嵌入播放器')
+    await expect(firstSlot.getByRole('link', { name: '前往 YouTube 播放' })).toHaveAttribute('href', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ')
+
+    await page.evaluate(() => {
+      const player = window.__streamGridFakePlayers?.[1] as unknown as { emitState(state: number): void }
+      player.emitState(1)
+    })
+    await expect(secondSlot).toContainText('播放中')
+    await expect(secondSlot).toHaveCount(1)
   } finally {
     await server.close()
   }

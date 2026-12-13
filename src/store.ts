@@ -241,6 +241,34 @@ export function updateStreamAtSlot(
   }
 }
 
+export function removeStreamFromConfig(config: Configuration, streamId: StreamId): ConfigChange {
+  if (!config.streams[streamId]) {
+    return { config, changed: false, error: 'missing-slot' }
+  }
+
+  const streams = { ...config.streams }
+  delete streams[streamId]
+
+  return {
+    config: {
+      ...config,
+      slots: config.slots.map(currentStreamId => currentStreamId === streamId ? null : currentStreamId),
+      streams,
+      primarySlot: config.primarySlot !== null && config.slots[config.primarySlot] === streamId
+        ? null
+        : config.primarySlot,
+      overflow: config.overflow.filter(entry => entry.streamId !== streamId),
+    },
+    changed: true,
+  }
+}
+
+export function removeStreamAtSlot(config: Configuration, slot: SlotIndex): ConfigChange {
+  const streamId = config.slots[slot]
+  if (!streamId) return { config, changed: false, error: 'missing-slot' }
+  return removeStreamFromConfig(config, streamId)
+}
+
 interface Playback {
   players: Map<StreamId, Player>
   playing: Set<StreamId>
