@@ -6,5 +6,6 @@ export const createFakePlayer: CreatePlayer = (_videoId, events) => ({
   pause: vi.fn(() => events.onState('paused')),
   setVolume: vi.fn(),
   setMuted: vi.fn(),
+  isMuted: vi.fn(() => true),
   destroy: vi.fn(),
 })

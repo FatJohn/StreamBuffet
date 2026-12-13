@@ -9,9 +9,13 @@ import {
   getLayoutMode,
   getStreamCount,
   MAX_FIXED_STREAMS,
+  pauseAllPlayback,
+  reconcileNativeAudio,
   removeStreamAtSlot,
+  setPlaybackVolume,
   type Configuration,
   type LayoutMode,
+  toggleAudioSource,
   updateStreamAtSlot,
 } from './store'
 import { canonicalYouTubeUrl, parseYouTubeUrl } from './youtube'
@@ -304,6 +308,17 @@ function StreamPlayer({
     })
 
     setGridPlayer(stream.id, player)
+    const playback = grid.getState().playback
+    try {
+      player.setVolume(playback.volume)
+    } catch {
+      // The ready callback and the next user action can retry this control.
+    }
+    try {
+      player.setMuted(playback.audioSource !== stream.id)
+    } catch {
+      // Keep mounting the slot; a failed control must not break the grid.
+    }
     const host = hostRef.current
     const mountPoint = host ? document.createElement('div') : null
     if (host && mountPoint) {
@@ -355,14 +370,29 @@ function StreamPlayer({
 function Workspace() {
   const { t } = useTranslation()
   const config = useStore(grid, state => state.config)
+  const playback = useStore(grid, state => state.playback)
   const playerRegistry = useRef(createPlayerRegistry(createYouTubePlayer)).current
   const [drafts, setDrafts] = useState<Record<number, Draft>>({})
   const [errors, setErrors] = useState<Record<number, string>>({})
   const [performanceWarning, setPerformanceWarning] = useState(false)
   const performanceWarningShown = useRef(false)
+  const previousMuted = useRef(new Map<string, boolean>())
   const mode = getLayoutMode(config.layout)
   const slotCount = getGridSlotCount(config)
   const streamCount = getStreamCount(config)
+
+  useEffect(() => {
+    const checkNativeAudio = () => {
+      const currentPlayback = grid.getState().playback
+      const result = reconcileNativeAudio(currentPlayback, previousMuted.current)
+      previousMuted.current = result.muted
+      if (result.playback !== currentPlayback) grid.setState({ playback: result.playback })
+    }
+
+    checkNativeAudio()
+    const interval = window.setInterval(checkNativeAudio, 250)
+    return () => window.clearInterval(interval)
+  }, [])
 
   function draftFor(slotIndex: number): Draft {
     return drafts[slotIndex] ?? createDraft(config, slotIndex)
@@ -457,6 +487,18 @@ function Workspace() {
     setErrors({})
   }
 
+  function pauseAll() {
+    grid.setState({ playback: pauseAllPlayback(grid.getState().playback) })
+  }
+
+  function changeVolume(value: string) {
+    grid.setState({ playback: setPlaybackVolume(grid.getState().playback, Number(value)) })
+  }
+
+  function toggleSlotAudio(streamId: string) {
+    grid.setState({ playback: toggleAudioSource(grid.getState().playback, streamId) })
+  }
+
   const gridStyle = mode === 'auto'
     ? { gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }
     : { gridTemplateColumns: `repeat(${config.layout.columns}, minmax(200px, 1fr))` }
@@ -485,6 +527,34 @@ function Workspace() {
             </select>
           </label>
         </div>
+        <div className="playback-controls" aria-label={t('workspace.playbackControls')}>
+          <button
+            type="button"
+            className="pause-all"
+            onClick={pauseAll}
+            disabled={playback.playing.size === 0}
+          >
+            {t('workspace.pauseAll')}
+          </button>
+          <label className="volume-control">
+            <span>{t('workspace.volume')}</span>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value={playback.volume}
+              aria-label={t('workspace.volume')}
+              onChange={event => changeVolume(event.target.value)}
+            />
+            <output>{playback.volume}%</output>
+          </label>
+          <span className="audio-source-status" role="status">
+            {playback.audioSource
+              ? t('workspace.audioSource', { name: config.streams[playback.audioSource]?.name ?? t('workspace.unnamedStream') })
+              : t('workspace.noAudioSource')}
+          </span>
+        </div>
         <p className="toolbar-status" aria-live="polite">
           {t('workspace.streamCount', { count: streamCount })}{mode === 'fixed' ? t('workspace.fixedLimit', { count: MAX_FIXED_STREAMS }) : ''}
         </p>
@@ -512,7 +582,22 @@ function Workspace() {
               <article className={`stream-slot${blocked ? ' stream-slot-blocked' : ''}`} data-testid={`grid-slot-${slotIndex + 1}`} key={stream?.id ?? `empty-${slotIndex}`}>
                 <div className="slot-heading">
                   <span>{t('workspace.slot', { number: slotIndex + 1 })}</span>
-                  {stream && <span className="slot-state">{t('workspace.joined')}</span>}
+                  {stream && (
+                    <div className="slot-heading-actions">
+                      <span className="slot-state">{t('workspace.joined')}</span>
+                      <button
+                        type="button"
+                        className={`slot-audio-toggle${playback.audioSource === stream.id ? ' slot-audio-toggle-active' : ''}`}
+                        aria-pressed={playback.audioSource === stream.id}
+                        aria-label={playback.audioSource === stream.id
+                          ? t('workspace.muteSlotAudio', { number: slotIndex + 1 })
+                          : t('workspace.enableSlotAudio', { number: slotIndex + 1 })}
+                        onClick={() => toggleSlotAudio(stream.id)}
+                      >
+                        <span aria-hidden="true">{playback.audioSource === stream.id ? '🔊' : '🔇'}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
                 {blocked ? (
                   <p className="slot-blocked-message">{t('workspace.blocked')}</p>

@@ -17,6 +17,7 @@ export interface Player {
   pause(): void
   setVolume(volume: number): void
   setMuted(muted: boolean): void
+  isMuted?(): boolean
   destroy(): void
 }
 
@@ -82,6 +83,7 @@ export function isEmbeddingBlockedError(error: PlayerError): boolean {
 interface YouTubePlayerInstance {
   mute(): void
   unMute(): void
+  isMuted(): boolean
   setVolume(volume: number): void
   playVideo(): void
   pauseVideo(): void
@@ -240,6 +242,8 @@ export const createYouTubePlayer: CreatePlayer = (videoId, events) => {
   let instance: YouTubePlayerInstance | null = null
   let mounted = false
   let destroyed = false
+  let desiredMuted = true
+  let desiredVolume = 100
 
   const player: Player = {
     mount(container) {
@@ -260,8 +264,18 @@ export const createYouTubePlayer: CreatePlayer = (videoId, events) => {
             events: {
               onReady(event) {
                 if (destroyed) return
-                event.target.mute()
-                event.target.setVolume(0)
+                try {
+                  event.target.setVolume(desiredVolume)
+                  if (desiredMuted) event.target.mute()
+                  else event.target.unMute()
+                } catch (error) {
+                  if (!destroyed) {
+                    events.onError(error instanceof Error
+                      ? error
+                      : new YouTubePlayerError('YouTube player controls are unavailable.'))
+                  }
+                  return
+                }
                 events.onState('idle')
               },
               onStateChange(event) {
@@ -292,12 +306,18 @@ export const createYouTubePlayer: CreatePlayer = (videoId, events) => {
     },
 
     setVolume(volume) {
-      instance?.setVolume(volume)
+      desiredVolume = Math.round(Math.max(0, Math.min(100, volume)))
+      instance?.setVolume(desiredVolume)
     },
 
     setMuted(muted) {
+      desiredMuted = muted
       if (muted) instance?.mute()
       else instance?.unMute()
+    },
+
+    isMuted() {
+      return instance?.isMuted() ?? desiredMuted
     },
 
     destroy() {
