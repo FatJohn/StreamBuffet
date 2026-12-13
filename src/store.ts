@@ -2,18 +2,243 @@ import { createStore } from 'zustand/vanilla'
 import type { Player } from './player'
 
 export type StreamId = string
-type SlotIndex = number
-type Stream = { id: StreamId; videoId: string; name?: string }
+export type SlotIndex = number
+export type LayoutMode = 'fixed' | 'auto'
+export type Stream = { id: StreamId; videoId: string; name?: string }
+
+export const MAX_FIXED_STREAMS = 6
+export const MAX_LAYOUT_DIMENSION = 3
+
+export type Layout = { rows: number; columns: number; mode?: LayoutMode }
 
 export interface Configuration {
   version: 1
   id: string
   name: string
-  layout: { rows: number; columns: number }
+  layout: Layout
   slots: (StreamId | null)[]
   streams: Record<StreamId, Stream>
   primarySlot: SlotIndex | null
   overflow: { streamId: StreamId; originalSlot: SlotIndex }[]
+}
+
+export type ConfigChange =
+  | { config: Configuration; changed: true }
+  | { config: Configuration; changed: false; error: 'duplicate' | 'fixed-limit' | 'missing-slot' }
+
+function clampDimension(value: number): number {
+  return Math.max(1, Math.min(MAX_LAYOUT_DIMENSION, Math.trunc(value)))
+}
+
+export function getLayoutMode(layout: Layout): LayoutMode {
+  return layout.mode ?? 'fixed'
+}
+
+export function getLayoutCapacity(layout: Layout): number {
+  return clampDimension(layout.rows) * clampDimension(layout.columns)
+}
+
+export function getGridSlotCount(config: Configuration): number {
+  if (getLayoutMode(config.layout) === 'fixed') return getLayoutCapacity(config.layout)
+  return Math.max(1, config.slots.length, Object.keys(config.streams).length + 1)
+}
+
+export function getStreamCount(config: Configuration): number {
+  return Object.keys(config.streams).length
+}
+
+function streamIdsInOrder(config: Configuration): StreamId[] {
+  const ids: StreamId[] = []
+  const seen = new Set<StreamId>()
+
+  for (const streamId of config.slots) {
+    if (streamId && config.streams[streamId] && !seen.has(streamId)) {
+      ids.push(streamId)
+      seen.add(streamId)
+    }
+  }
+
+  for (const entry of [...config.overflow].sort((a, b) => a.originalSlot - b.originalSlot)) {
+    if (config.streams[entry.streamId] && !seen.has(entry.streamId)) {
+      ids.push(entry.streamId)
+      seen.add(entry.streamId)
+    }
+  }
+
+  for (const streamId of Object.keys(config.streams)) {
+    if (!seen.has(streamId)) ids.push(streamId)
+  }
+
+  return ids
+}
+
+function nextStreamId(videoId: string): StreamId {
+  return `stream-${videoId}`
+}
+
+function hasVideo(config: Configuration, videoId: string, exceptStreamId?: StreamId): boolean {
+  return Object.values(config.streams).some(
+    stream => stream.videoId === videoId && stream.id !== exceptStreamId,
+  )
+}
+
+function withOverflow(
+  slots: (StreamId | null)[],
+  streams: Record<StreamId, Stream>,
+  layout: Layout,
+): { slots: (StreamId | null)[]; overflow: Configuration['overflow'] } {
+  const mode = getLayoutMode(layout)
+  const capacity = mode === 'fixed' ? Math.min(getLayoutCapacity(layout), MAX_FIXED_STREAMS) : Infinity
+  const nextSlots = [...slots]
+  const overflow: Configuration['overflow'] = []
+
+  nextSlots.forEach((streamId, index) => {
+    if (streamId && streams[streamId] && index >= capacity) {
+      nextSlots[index] = null
+      overflow.push({ streamId, originalSlot: index })
+    }
+  })
+
+  return { slots: nextSlots, overflow }
+}
+
+export function changeLayout(
+  config: Configuration,
+  layout: { rows: number; columns: number; mode: LayoutMode },
+): Configuration {
+  const nextLayout: Layout = {
+    rows: clampDimension(layout.rows),
+    columns: clampDimension(layout.columns),
+    mode: layout.mode,
+  }
+  const nextSlots = [...config.slots]
+  const knownOverflow = new Map(config.overflow.map(entry => [entry.streamId, entry.originalSlot]))
+  const capacity = nextLayout.mode === 'fixed'
+    ? Math.min(getLayoutCapacity(nextLayout), MAX_FIXED_STREAMS)
+    : Infinity
+
+  for (let index = 0; index < nextSlots.length; index += 1) {
+    const streamId = nextSlots[index]
+    if (streamId && nextLayout.mode === 'fixed' && index >= capacity) {
+      nextSlots[index] = null
+      knownOverflow.set(streamId, index)
+    }
+  }
+
+  const orderedOverflow = [...knownOverflow.entries()].sort((a, b) => a[1] - b[1])
+  for (const [streamId, originalSlot] of orderedOverflow) {
+    if (!config.streams[streamId]) continue
+    const target = nextLayout.mode === 'auto' ? originalSlot : originalSlot
+    if (target < capacity && nextSlots[target] === null) {
+      nextSlots[target] = streamId
+      knownOverflow.delete(streamId)
+    } else if (nextLayout.mode === 'auto') {
+      const appendAt = nextSlots.length
+      nextSlots.push(streamId)
+      knownOverflow.delete(streamId)
+      knownOverflow.set(streamId, appendAt)
+    }
+  }
+
+  for (const streamId of streamIdsInOrder({ ...config, slots: nextSlots, overflow: [] })) {
+    if (nextSlots.includes(streamId)) continue
+    if (nextLayout.mode === 'fixed') {
+      knownOverflow.set(streamId, knownOverflow.get(streamId) ?? nextSlots.length)
+      nextSlots.push(null)
+    } else {
+      nextSlots.push(streamId)
+    }
+  }
+
+  const normalized = withOverflow(nextSlots, config.streams, nextLayout)
+  const overflow = [...knownOverflow.entries()]
+    .filter(([streamId]) => normalized.slots.includes(streamId) === false)
+    .map(([streamId, originalSlot]) => ({ streamId, originalSlot }))
+
+  return {
+    ...config,
+    layout: nextLayout,
+    slots: normalized.slots,
+    overflow: [...normalized.overflow, ...overflow]
+      .filter((entry, index, entries) => entries.findIndex(item => item.streamId === entry.streamId) === index)
+      .sort((a, b) => a.originalSlot - b.originalSlot),
+  }
+}
+
+export function addStreamToConfig(
+  config: Configuration,
+  videoId: string,
+  name: string,
+  preferredSlot?: SlotIndex,
+): ConfigChange {
+  if (hasVideo(config, videoId)) return { config, changed: false, error: 'duplicate' }
+
+  const mode = getLayoutMode(config.layout)
+  const streamCount = getStreamCount(config)
+  if (mode === 'fixed' && streamCount >= MAX_FIXED_STREAMS) {
+    return { config, changed: false, error: 'fixed-limit' }
+  }
+
+  const slotCount = mode === 'fixed'
+    ? Math.min(getLayoutCapacity(config.layout), MAX_FIXED_STREAMS)
+    : Math.max(1, config.slots.length, streamCount)
+  const reservedSlots = new Set(config.overflow.map(entry => entry.originalSlot))
+  const slot = preferredSlot !== undefined && preferredSlot < slotCount
+    ? preferredSlot
+    : config.slots.findIndex((streamId, index) => index < slotCount && streamId === null && !reservedSlots.has(index))
+  const firstUnreservedEmptySlot = config.slots.findIndex(
+    (streamId, index) => streamId === null && !reservedSlots.has(index),
+  )
+  const targetSlot = slot >= 0
+    ? slot
+    : firstUnreservedEmptySlot >= 0
+      ? firstUnreservedEmptySlot
+      : config.slots.length
+  const streamId = nextStreamId(videoId)
+  const slots = [...config.slots]
+  while (slots.length <= targetSlot) slots.push(null)
+  slots[targetSlot] = streamId
+
+  const nextConfig: Configuration = {
+    ...config,
+    slots,
+    streams: {
+      ...config.streams,
+      [streamId]: { id: streamId, videoId, name: name.trim() || '未命名串流' },
+    },
+  }
+  const normalized = withOverflow(nextConfig.slots, nextConfig.streams, nextConfig.layout)
+  const overflow = [...config.overflow, ...normalized.overflow]
+    .filter((entry, index, entries) => entries.findIndex(item => item.streamId === entry.streamId) === index)
+    .sort((a, b) => a.originalSlot - b.originalSlot)
+  return {
+    config: { ...nextConfig, slots: normalized.slots, overflow },
+    changed: true,
+  }
+}
+
+export function updateStreamAtSlot(
+  config: Configuration,
+  slot: SlotIndex,
+  videoId: string,
+  name: string,
+): ConfigChange {
+  const streamId = config.slots[slot]
+  if (!streamId || !config.streams[streamId]) {
+    return { config, changed: false, error: 'missing-slot' }
+  }
+  if (hasVideo(config, videoId, streamId)) return { config, changed: false, error: 'duplicate' }
+
+  return {
+    config: {
+      ...config,
+      streams: {
+        ...config.streams,
+        [streamId]: { ...config.streams[streamId], videoId, name: name.trim() || '未命名串流' },
+      },
+    },
+    changed: true,
+  }
 }
 
 interface Playback {
