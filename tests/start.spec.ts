@@ -9,7 +9,9 @@ declare global {
       volume: number
       destroyed: boolean
       pauseCalls: number
+      playCalls: number
     }>
+    __rejectNextFullscreen?: boolean
   }
 }
 
@@ -39,6 +41,7 @@ async function mockYouTubeIframeApi(page: Page) {
       volume = 100
       destroyed = false
       pauseCalls = 0
+      playCalls = 0
 
       constructor(element: HTMLElement, options: FakeOptions) {
         this.element = element
@@ -71,6 +74,7 @@ async function mockYouTubeIframeApi(page: Page) {
       }
 
       playVideo() {
+        this.playCalls += 1
         this.options.events.onStateChange({ data: 1 })
       }
 
@@ -95,6 +99,40 @@ async function mockYouTubeIframeApi(page: Page) {
 
     const state = window as Window & { YT?: { Player: typeof FakePlayer } }
     state.YT = { Player: FakePlayer }
+  })
+}
+
+async function mockFullscreen(page: Page) {
+  await page.addInitScript(() => {
+    let fullscreenElement: Element | null = null
+    const state = window as Window & { __rejectNextFullscreen?: boolean }
+
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      get: () => fullscreenElement,
+    })
+    Object.defineProperty(HTMLElement.prototype, 'requestFullscreen', {
+      configurable: true,
+      writable: true,
+      value(this: HTMLElement) {
+        if (state.__rejectNextFullscreen) {
+          state.__rejectNextFullscreen = false
+          return Promise.reject(new DOMException('fullscreen denied', 'NotAllowedError'))
+        }
+        fullscreenElement = this
+        document.dispatchEvent(new Event('fullscreenchange'))
+        return Promise.resolve()
+      },
+    })
+    Object.defineProperty(document, 'exitFullscreen', {
+      configurable: true,
+      writable: true,
+      value() {
+        fullscreenElement = null
+        document.dispatchEvent(new Event('fullscreenchange'))
+        return Promise.resolve()
+      },
+    })
   })
 }
 
@@ -379,6 +417,108 @@ test('工具列全部暫停、全域音量與逐格唯一音源控制不會批�
     await expect(firstSlot).toContainText('已暫停')
     await expect(secondSlot).toContainText('已暫停')
     expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.pauseCalls))).toEqual([1, 1])
+  } finally {
+    await server.close()
+  }
+})
+
+test('整面與單格全螢幕保留播放器、音源並提示逐格手動恢復', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await mockFullscreen(page)
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue()
+      return route.abort()
+    })
+    await page.goto(url)
+    await acceptConsent(page)
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    const secondSlot = page.getByTestId('grid-slot-2')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await secondSlot.getByLabel('YouTube 網址').fill('https://youtu.be/aaaaaaaaaaa')
+    await secondSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(2)
+
+    await page.evaluate(() => {
+      const players = window.__streamGridFakePlayers as unknown as Array<{ playVideo(): void }>
+      players[0]!.playVideo()
+    })
+    await firstSlot.getByRole('button', { name: '啟用第 1 格聲音' }).click()
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([false, true])
+
+    await page.getByTestId('fullscreen-grid').click()
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe('grid-viewport')
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.pauseCalls))).toEqual([0, 0])
+    await page.evaluate(() => document.exitFullscreen())
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement)).toBeNull()
+
+    await secondSlot.getByRole('button', { name: '第 2 格全螢幕' }).click()
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.getAttribute('data-fullscreen-stream-id') ?? null)).toBe('stream-aaaaaaaaaaa')
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.pauseCalls))).toEqual([1, 0])
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([true, false])
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.playCalls))).toEqual([1, 0])
+
+    await page.evaluate(() => document.exitFullscreen())
+    await expect(page.getByTestId('fullscreen-notice')).toBeVisible()
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => ({ muted: player.muted, destroyed: player.destroyed, playCalls: player.playCalls })))).toEqual([
+      { muted: false, destroyed: false, playCalls: 1 },
+      { muted: true, destroyed: false, playCalls: 0 },
+    ])
+    await expect(page.getByText('目前聲音：未命名串流')).toBeVisible()
+  } finally {
+    await server.close()
+  }
+})
+
+test('拒絕單格全螢幕時不改變播放與音源狀態', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await mockFullscreen(page)
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue()
+      return route.abort()
+    })
+    await page.goto(url)
+    await acceptConsent(page)
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    const secondSlot = page.getByTestId('grid-slot-2')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await secondSlot.getByLabel('YouTube 網址').fill('https://youtu.be/aaaaaaaaaaa')
+    await secondSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(2)
+    await page.evaluate(() => {
+      const player = window.__streamGridFakePlayers?.[0] as unknown as { playVideo(): void }
+      player.playVideo()
+    })
+    await firstSlot.getByRole('button', { name: '啟用第 1 格聲音' }).click()
+
+    await page.evaluate(() => {
+      window.__rejectNextFullscreen = true
+    })
+    await secondSlot.getByRole('button', { name: '第 2 格全螢幕' }).click()
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement)).toBeNull()
+    expect(await page.evaluate(() => ({
+      muted: window.__streamGridFakePlayers?.map(player => player.muted),
+      pauseCalls: window.__streamGridFakePlayers?.map(player => player.pauseCalls),
+      playCalls: window.__streamGridFakePlayers?.map(player => player.playCalls),
+    }))).toEqual({ muted: [false, true], pauseCalls: [0, 0], playCalls: [1, 0] })
+    await expect(page.getByTestId('fullscreen-notice')).toHaveCount(0)
   } finally {
     await server.close()
   }
