@@ -27,3 +27,97 @@ for (const base of ['/', '/StreamGrid/']) {
     }
   })
 }
+
+test('逐格輸入網址、判重並在縮放時保留原位置', async ({ page }) => {
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    const unexpected: string[] = []
+    await page.route('**/*', route => {
+      const request = route.request().url()
+      if (request.startsWith(url)) return route.continue()
+      unexpected.push(request)
+      return route.abort()
+    })
+    await page.goto(url)
+    await page.setViewportSize({ width: 320, height: 480 })
+    const firstRect = await page.getByTestId('grid-slot-1').evaluate(element => {
+      const rect = element.getBoundingClientRect()
+      return { width: rect.width, height: rect.height }
+    })
+    expect(firstRect.width).toBeGreaterThanOrEqual(200)
+    expect(firstRect.height).toBeGreaterThanOrEqual(200)
+    expect(await page.getByTestId('stream-grid').evaluate(element => getComputedStyle(element).gap)).toBe('0px')
+    expect(await page.locator('.grid-viewport').evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true)
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    const secondSlot = page.getByTestId('grid-slot-2')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://www.youtube.com/watch?v=dQw4w9WgXcQ')
+    await firstSlot.getByLabel('名稱').fill('第一格')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect(firstSlot.getByLabel('名稱')).toHaveValue('第一格')
+
+    await secondSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await secondSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect(secondSlot).toContainText('這部影片已在其他格')
+    await expect(firstSlot.getByLabel('名稱')).toHaveValue('第一格')
+
+    await secondSlot.getByLabel('YouTube 網址').fill('not a youtube url')
+    await secondSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect(secondSlot).toContainText('請輸入有效的 YouTube')
+    await expect(firstSlot.getByLabel('名稱')).toHaveValue('第一格')
+
+    await page.getByLabel('欄').selectOption('3')
+    for (const [index, name] of [[1, '第二格'], [2, '第三格'], [3, '第四格'], [4, '第五格'], [5, '第六格']] as const) {
+      const slot = page.getByTestId(`grid-slot-${index + 1}`)
+      await slot.getByLabel('YouTube 網址').fill(`https://www.youtube.com/live/${String(index).padStart(11, '0')}`)
+      await slot.getByLabel('名稱').fill(name)
+      await slot.getByRole('button', { name: '加入這格' }).click()
+    }
+    await expect(page.getByText('已加入 6 路')).toBeVisible()
+
+    await page.getByLabel('欄').selectOption('2')
+    await expect(page.getByRole('region', { name: '待恢復串流' })).toContainText('第五格')
+    await expect(page.getByRole('region', { name: '待恢復串流' })).toContainText('第六格')
+    await page.getByLabel('欄').selectOption('3')
+    await expect(page.getByRole('region', { name: '待恢復串流' })).toHaveCount(0)
+    expect(unexpected).toEqual([])
+  } finally {
+    await server.close()
+  }
+})
+
+test('自動排列加入第七路時只顯示一次效能提醒', async ({ page }) => {
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue()
+      return route.abort()
+    })
+    await page.goto(url)
+    await page.getByLabel('版面模式').selectOption('auto')
+
+    for (let index = 0; index < 7; index += 1) {
+      const slot = page.getByTestId(`grid-slot-${index + 1}`)
+      await slot.getByLabel('YouTube 網址').fill(`https://youtu.be/${String(index).padStart(11, '0')}`)
+      await slot.getByLabel('名稱').fill(`串流 ${index + 1}`)
+      await slot.getByRole('button', { name: '加入這格' }).click()
+    }
+
+    await expect(page.getByTestId('performance-warning')).toBeVisible()
+    await page.getByTestId('performance-warning').getByRole('button', { name: '關閉提醒' }).click()
+    await expect(page.getByTestId('performance-warning')).toHaveCount(0)
+    await expect(page.getByText('已加入 7 路')).toBeVisible()
+  } finally {
+    await server.close()
+  }
+})

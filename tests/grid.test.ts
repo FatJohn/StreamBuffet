@@ -1,5 +1,11 @@
 import { expect, test, vi } from 'vitest'
-import { createGridStore, type Configuration } from '../src/store'
+import {
+  addStreamToConfig,
+  changeLayout,
+  createGridStore,
+  getStreamCount,
+  type Configuration,
+} from '../src/store'
 import { createFakePlayer } from './fakePlayer'
 
 test('換位保留串流實例，重開配置不帶入播放狀態', () => {
@@ -33,4 +39,85 @@ test('換位保留串流實例，重開配置不帶入播放狀態', () => {
   expect(createGridStore(saved).getState().playback).toEqual({
     players: new Map(), playing: new Set(), audioSource: null,
   })
+})
+
+function sixStreamConfig(mode: 'fixed' | 'auto' = 'fixed'): Configuration {
+  const streams = Object.fromEntries(Array.from({ length: 6 }, (_, index) => {
+    const id = `stream-${index}`
+    return [id, { id, videoId: `video-${String(index).padStart(7, '0')}`, name: `第 ${index + 1} 路` }]
+  }))
+  return {
+    id: 'grid', version: 1, name: '客廳',
+    layout: { rows: 2, columns: 3, mode },
+    slots: Object.keys(streams), streams,
+    primarySlot: null, overflow: [],
+  }
+}
+
+test('固定版面縮放時保留超額格位，放大後依原位置恢復', () => {
+  const config = sixStreamConfig()
+  const shrunk = changeLayout(config, { rows: 2, columns: 2, mode: 'fixed' })
+
+  expect(shrunk.slots.slice(0, 4)).toEqual(config.slots.slice(0, 4))
+  expect(shrunk.overflow).toEqual([
+    { streamId: 'stream-4', originalSlot: 4 },
+    { streamId: 'stream-5', originalSlot: 5 },
+  ])
+  expect(getStreamCount(shrunk)).toBe(6)
+
+  const expanded = changeLayout(shrunk, { rows: 2, columns: 3, mode: 'fixed' })
+  expect(expanded.slots.slice(0, 6)).toEqual(config.slots)
+  expect(expanded.overflow).toEqual([])
+})
+
+test('固定六路不接受第七路，且拒絕時不改動配置', () => {
+  const config = sixStreamConfig()
+  const result = addStreamToConfig(config, 'new-video', '第七路')
+
+  expect(result).toEqual({ config, changed: false, error: 'fixed-limit' })
+})
+
+test('縮小後新增串流不會覆蓋尚未恢復的原位置', () => {
+  const full = sixStreamConfig()
+  const five: Configuration = {
+    ...full,
+    slots: [...full.slots.slice(0, 5), null],
+    streams: Object.fromEntries(Object.entries(full.streams).slice(0, 5)),
+  }
+  const shrunk = changeLayout(five, { rows: 2, columns: 2, mode: 'fixed' })
+  const result = addStreamToConfig(shrunk, 'new-video', '第六路')
+
+  expect(result.changed).toBe(true)
+  if (result.changed) {
+    expect(result.config.overflow).toEqual([
+      { streamId: 'stream-4', originalSlot: 4 },
+      { streamId: 'stream-new-video', originalSlot: 5 },
+    ])
+  }
+})
+
+test('自動排列可加入第七路並保留一次性效能提醒所需的數量訊號', () => {
+  const config = sixStreamConfig('auto')
+  const result = addStreamToConfig(config, 'new-video', '第七路')
+
+  expect(result.changed).toBe(true)
+  if (result.changed) {
+    expect(getStreamCount(result.config)).toBe(7)
+    expect(result.config.overflow).toEqual([])
+  }
+})
+
+test('不同網址解析出的同一影片不會新增第二格', () => {
+  const config: Configuration = {
+    id: 'grid', version: 1, name: '客廳',
+    layout: { rows: 2, columns: 2, mode: 'fixed' },
+    slots: [null, null, null, null], streams: {},
+    primarySlot: null, overflow: [],
+  }
+  const first = addStreamToConfig(config, 'dQw4w9WgXcQ', '第一格', 0)
+  expect(first.changed).toBe(true)
+  if (!first.changed) return
+
+  const duplicate = addStreamToConfig(first.config, 'dQw4w9WgXcQ', '重複', 1)
+  expect(duplicate).toEqual({ config: first.config, changed: false, error: 'duplicate' })
 })
