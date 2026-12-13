@@ -8,6 +8,7 @@ declare global {
       muted: boolean
       volume: number
       destroyed: boolean
+      pauseCalls: number
     }>
   }
 }
@@ -37,6 +38,7 @@ async function mockYouTubeIframeApi(page: Page) {
       muted = false
       volume = 100
       destroyed = false
+      pauseCalls = 0
 
       constructor(element: HTMLElement, options: FakeOptions) {
         this.element = element
@@ -64,11 +66,16 @@ async function mockYouTubeIframeApi(page: Page) {
         this.volume = volume
       }
 
+      isMuted() {
+        return this.muted
+      }
+
       playVideo() {
         this.options.events.onStateChange({ data: 1 })
       }
 
       pauseVideo() {
+        this.pauseCalls += 1
         this.options.events.onStateChange({ data: 2 })
       }
 
@@ -280,7 +287,7 @@ test('播放器以穩定串流識別管理，替換與移除只處理對應實�
     })).toEqual({
       vars: expect.objectContaining({ autoplay: 0, controls: 1, playsinline: 1 }),
       muted: true,
-      volume: 0,
+      volume: 100,
     })
 
     await firstSlot.getByLabel('名稱').fill('改名不重建')
@@ -301,6 +308,77 @@ test('播放器以穩定串流識別管理，替換與移除只處理對應實�
     await expect(firstSlot.getByLabel('YouTube 網址')).toBeVisible()
     await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.destroyed))).toEqual([true, false, true])
     await expect(secondSlot.getByTestId('player-host-2')).toBeVisible()
+  } finally {
+    await server.close()
+  }
+})
+
+test('工具列全部暫停、全域音量與逐格唯一音源控制不會批次播放', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue()
+      return route.abort()
+    })
+    await page.goto(url)
+    await acceptConsent(page)
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    const secondSlot = page.getByTestId('grid-slot-2')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await secondSlot.getByLabel('YouTube 網址').fill('https://youtu.be/aaaaaaaaaaa')
+    await secondSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(2)
+    await expect(page.getByRole('button', { name: '全部播放' })).toHaveCount(0)
+
+    await page.evaluate(() => {
+      const players = window.__streamGridFakePlayers as unknown as Array<{ playVideo(): void }>
+      players[0]!.playVideo()
+      players[1]!.playVideo()
+    })
+    await expect(firstSlot).toContainText('播放中')
+    await expect(secondSlot).toContainText('播放中')
+
+    await page.getByLabel('全域音量').fill('37')
+    await expect(page.getByLabel('全域音量')).toHaveValue('37')
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.volume))).toEqual([37, 37])
+
+    await firstSlot.getByRole('button', { name: '啟用第 1 格聲音' }).click()
+    await expect(firstSlot.getByRole('button', { name: '靜音第 1 格' })).toHaveAttribute('aria-pressed', 'true')
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([false, true])
+
+    await secondSlot.getByRole('button', { name: '啟用第 2 格聲音' }).click()
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([true, false])
+    await secondSlot.getByRole('button', { name: '靜音第 2 格' }).click()
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([true, true])
+    await expect(page.getByText('目前全靜音')).toBeVisible()
+
+    await page.evaluate(() => {
+      const players = window.__streamGridFakePlayers as unknown as Array<{ unMute(): void }>
+      players[0]!.unMute()
+    })
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([false, true])
+    await expect(firstSlot.getByRole('button', { name: '靜音第 1 格' })).toHaveAttribute('aria-pressed', 'true')
+
+    await page.evaluate(() => {
+      const players = window.__streamGridFakePlayers as unknown as Array<{ unMute(): void }>
+      players[1]!.unMute()
+    })
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([true, false])
+
+    const pauseAll = page.getByRole('button', { name: '全部暫停' })
+    await expect(pauseAll).toBeEnabled()
+    await pauseAll.click()
+    await expect(firstSlot).toContainText('已暫停')
+    await expect(secondSlot).toContainText('已暫停')
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.pauseCalls))).toEqual([1, 1])
   } finally {
     await server.close()
   }

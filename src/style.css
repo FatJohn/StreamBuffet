@@ -326,6 +326,64 @@ select:focus-visible {
   white-space: nowrap;
 }
 
+.playback-controls {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.playback-controls button,
+.volume-control input {
+  accent-color: #2dd4bf;
+}
+
+.pause-all {
+  min-height: 2.25rem;
+  border: 1px solid #52525b;
+  border-radius: 0.25rem;
+  padding: 0.3rem 0.7rem;
+  background: #27272a;
+  color: #f4f4f5;
+  font-weight: 700;
+}
+
+.pause-all:hover:not(:disabled) {
+  border-color: #2dd4bf;
+  background: #3f3f46;
+}
+
+.pause-all:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.volume-control {
+  display: grid;
+  grid-template-columns: auto minmax(7rem, 10rem) auto;
+  align-items: center;
+  gap: 0.45rem;
+  color: #d4d4d8;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.volume-control input {
+  width: 100%;
+}
+
+.volume-control output {
+  min-width: 2.5rem;
+  color: #a1a1aa;
+  text-align: right;
+}
+
+.audio-source-status {
+  max-width: 14rem;
+  color: #a1a1aa;
+  font-size: 0.75rem;
+}
+
 .notice {
   display: flex;
   align-items: center;
@@ -389,10 +447,34 @@ select:focus-visible {
   font-weight: 700;
 }
 
+.slot-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
 .slot-state {
   color: #5eead4;
   font-size: 0.7rem;
   font-weight: 500;
+}
+
+.slot-audio-toggle {
+  display: inline-grid;
+  width: 2rem;
+  height: 2rem;
+  place-items: center;
+  border: 1px solid #52525b;
+  border-radius: 0.25rem;
+  padding: 0;
+  background: #18181b;
+  font-size: 0.9rem;
+}
+
+.slot-audio-toggle:hover,
+.slot-audio-toggle-active {
+  border-color: #2dd4bf;
+  background: #134e4a;
 }
 
 .player-region {

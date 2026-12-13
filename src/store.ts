@@ -269,15 +269,187 @@ export function removeStreamAtSlot(config: Configuration, slot: SlotIndex): Conf
   return removeStreamFromConfig(config, streamId)
 }
 
-interface Playback {
+export interface Playback {
   players: Map<StreamId, Player>
   playing: Set<StreamId>
   audioSource: StreamId | null
+  volume: number
+}
+
+export function clampPlaybackVolume(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.round(Math.max(0, Math.min(100, value)))
+}
+
+function tryPlayerOperation(operation: () => void): boolean {
+  try {
+    operation()
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function setPlaybackVolume(playback: Playback, volume: number): Playback {
+  const nextVolume = clampPlaybackVolume(volume)
+  for (const player of playback.players.values()) {
+    tryPlayerOperation(() => player.setVolume(nextVolume))
+  }
+  return { ...playback, volume: nextVolume }
+}
+
+function mutePlayerAndObserve(
+  streamId: StreamId,
+  player: Player,
+  observed: Map<StreamId, boolean>,
+): boolean {
+  const before = readMuted(player)
+  if (before === true) {
+    observed.set(streamId, true)
+    return true
+  }
+
+  if (!tryPlayerOperation(() => player.setMuted(true))) {
+    if (before === false) observed.set(streamId, false)
+    else observed.delete(streamId)
+    return false
+  }
+
+  const after = readMuted(player)
+  if (after === null) observed.delete(streamId)
+  else observed.set(streamId, after)
+  return after !== false
+}
+
+function mutePlayersExcept(
+  playback: Playback,
+  exceptStreamId: StreamId | null,
+  observed: Map<StreamId, boolean>,
+): boolean {
+  let allMuted = true
+  for (const [streamId, player] of playback.players) {
+    if (streamId === exceptStreamId) continue
+    if (!mutePlayerAndObserve(streamId, player, observed)) allMuted = false
+  }
+  return allMuted
+}
+
+export function toggleAudioSource(playback: Playback, streamId: StreamId): Playback {
+  const nextAudioSource = playback.audioSource === streamId
+    ? null
+    : playback.players.has(streamId)
+      ? streamId
+      : null
+  const observed = new Map<StreamId, boolean>()
+  const othersMuted = mutePlayersExcept(playback, nextAudioSource, observed)
+
+  if (!othersMuted) {
+    // A newly selected native source may already be audible. Mute it too when
+    // the hand-off cannot be made safe, but keep the previous state uncommitted.
+    if (nextAudioSource && nextAudioSource !== playback.audioSource) {
+      const player = playback.players.get(nextAudioSource)
+      if (player) mutePlayerAndObserve(nextAudioSource, player, observed)
+    }
+    return { ...playback }
+  }
+
+  if (nextAudioSource) {
+    const player = playback.players.get(nextAudioSource)
+    if (!player) return { ...playback }
+    if (!tryPlayerOperation(() => player.setVolume(playback.volume))) {
+      mutePlayerAndObserve(nextAudioSource, player, observed)
+      return { ...playback, audioSource: null }
+    }
+    if (!tryPlayerOperation(() => player.setMuted(false))) {
+      mutePlayerAndObserve(nextAudioSource, player, observed)
+      return { ...playback, audioSource: null }
+    }
+  }
+
+  return { ...playback, audioSource: nextAudioSource }
+}
+
+export function pauseAllPlayback(playback: Playback): Playback {
+  const remaining = new Set<StreamId>()
+  for (const streamId of playback.playing) {
+    const player = playback.players.get(streamId)
+    if (!player || !tryPlayerOperation(() => player.pause())) remaining.add(streamId)
+  }
+  return { ...playback, playing: remaining }
+}
+
+function readMuted(player: Player): boolean | null {
+  if (!player.isMuted) return null
+  try {
+    return player.isMuted()
+  } catch {
+    return null
+  }
+}
+
+export function reconcileNativeAudio(
+  playback: Playback,
+  previousMuted: ReadonlyMap<StreamId, boolean> = new Map(),
+): { playback: Playback; muted: Map<StreamId, boolean> } {
+  const muted = new Map<StreamId, boolean>()
+  const unmuted: StreamId[] = []
+  const newlyUnmuted: StreamId[] = []
+
+  for (const [streamId, player] of playback.players) {
+    const isMuted = readMuted(player)
+    if (isMuted === null) continue
+    muted.set(streamId, isMuted)
+    if (!isMuted) {
+      unmuted.push(streamId)
+      if (previousMuted.get(streamId) === true) newlyUnmuted.push(streamId)
+    }
+  }
+
+  if (muted.size === 0) {
+    // Without any readable state, keep the existing source as the only
+    // allowed exception; with no source, force every player silent.
+    mutePlayersExcept(playback, playback.audioSource, muted)
+    return { playback, muted }
+  }
+
+  let nextAudioSource = playback.audioSource
+  if (newlyUnmuted.length > 0) {
+    nextAudioSource = newlyUnmuted.at(-1) ?? null
+  } else if (nextAudioSource && muted.has(nextAudioSource)) {
+    if (muted.get(nextAudioSource) === false) {
+      nextAudioSource = unmuted.find(streamId => streamId !== nextAudioSource) ?? nextAudioSource
+    } else {
+      nextAudioSource = unmuted[0] ?? null
+    }
+  } else if (!nextAudioSource) {
+    nextAudioSource = unmuted.at(-1) ?? null
+  }
+
+  if (nextAudioSource) {
+    const othersMuted = mutePlayersExcept(playback, nextAudioSource, muted)
+    if (!othersMuted) {
+      // Do not publish a new source until every other player accepted mute.
+      // The selected player was already natively unmuted, so best-effort mute
+      // it as well to avoid leaving two audible players after a failed handoff.
+      if (nextAudioSource !== playback.audioSource) {
+        const player = playback.players.get(nextAudioSource)
+        if (player) mutePlayerAndObserve(nextAudioSource, player, muted)
+      }
+      return { playback, muted }
+    }
+  }
+
+  return {
+    playback: nextAudioSource === playback.audioSource
+      ? playback
+      : { ...playback, audioSource: nextAudioSource },
+    muted,
+  }
 }
 
 export function createGridStore(config: Configuration) {
   return createStore<{ config: Configuration; playback: Playback }>(() => ({
     config,
-    playback: { players: new Map(), playing: new Set(), audioSource: null },
+    playback: { players: new Map(), playing: new Set(), audioSource: null, volume: 100 },
   }))
 }
