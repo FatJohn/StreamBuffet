@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client'
-import { useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useTranslation } from 'react-i18next'
 import { useStore } from 'zustand'
 import {
   addStreamToConfig,
@@ -14,6 +15,14 @@ import {
 } from './store'
 import { canonicalYouTubeUrl, parseYouTubeUrl } from './youtube'
 import { createGridStore } from './store'
+import {
+  readStoredConsent,
+  writeStoredConsent,
+  writeStoredLanguage,
+  type ConsentState,
+  type Language,
+} from './storage'
+import './i18n'
 import './style.css'
 
 const grid = createGridStore({
@@ -28,6 +37,7 @@ const grid = createGridStore({
 })
 
 type Draft = { url: string; name: string }
+type StorageNotice = 'language' | 'consent'
 
 function createDraft(config: Configuration, slotIndex: number): Draft {
   const streamId = config.slots[slotIndex]
@@ -38,18 +48,164 @@ function createDraft(config: Configuration, slotIndex: number): Draft {
   }
 }
 
-function errorMessage(error: 'duplicate' | 'fixed-limit' | 'missing-slot'): string {
-  switch (error) {
-    case 'duplicate':
-      return '這部影片已在其他格，請使用不同的 YouTube 網址。'
-    case 'fixed-limit':
-      return '固定版面最多保留六路，未新增第七路。'
-    case 'missing-slot':
-      return '這個格位目前沒有可更新的串流。'
-  }
+function activeLanguage(language: string | undefined): Language {
+  return language === 'en' ? 'en' : 'zh-Hant'
 }
 
-function App() {
+function LanguageControl({ onStorageFailure }: { onStorageFailure: (notice: StorageNotice) => void }) {
+  const { t, i18n } = useTranslation()
+  const language = activeLanguage(i18n.resolvedLanguage ?? i18n.language)
+
+  async function changeLanguage(nextLanguage: Language) {
+    try {
+      await i18n.changeLanguage(nextLanguage)
+      if (!writeStoredLanguage(nextLanguage)) onStorageFailure('language')
+    } catch {
+      onStorageFailure('language')
+    }
+  }
+
+  return (
+    <label className="language-control">
+      <span>{t('language.label')}</span>
+      <select
+        aria-label={t('language.label')}
+        data-testid="language-select"
+        value={language}
+        onChange={event => void changeLanguage(event.target.value as Language)}
+      >
+        <option value="zh-Hant">{t('language.chinese')}</option>
+        <option value="en">{t('language.english')}</option>
+      </select>
+    </label>
+  )
+}
+
+function PolicyDocument() {
+  const { t } = useTranslation()
+
+  return (
+    <article className="policy-document" data-testid="policy-document">
+      <section>
+        <h2>{t('policy.termsTitle')}</h2>
+        <p>
+          {t('policy.termsBeforeLink')}{' '}
+          <a href={t('policy.youtubeTerms')} target="_blank" rel="noreferrer">
+            {t('policy.termsLink')}
+          </a>{' '}
+          {t('policy.termsAfterLink')}
+        </p>
+      </section>
+
+      <section>
+        <h2>{t('policy.privacyTitle')}</h2>
+        <h3>{t('policy.p1Label')}</h3>
+        <p>{t('policy.p1')}</p>
+        <h3>{t('policy.p2Label')}</h3>
+        <p>
+          {t('policy.p2BeforeLink')}{' '}
+          <a href={t('policy.googlePrivacy')} target="_blank" rel="noreferrer">
+            {t('policy.p2Link')}
+          </a>
+          {t('policy.p2AfterLink')}
+        </p>
+        <h3>{t('policy.p3Label')}</h3>
+        <p>{t('policy.p3')}</p>
+        <h3>{t('policy.p4Label')}</h3>
+        <p>{t('policy.p4')}</p>
+        <h3>{t('policy.p5Label')}</h3>
+        <p>{t('policy.p5')}</p>
+        <h3>{t('policy.p6Label')}</h3>
+        <p>{t('policy.p6')}</p>
+      </section>
+
+      <section>
+        <h2>{t('policy.choiceTitle')}</h2>
+        <p>{t('policy.choice')}</p>
+      </section>
+    </article>
+  )
+}
+
+function AppHeader({
+  showPolicy,
+  onStorageFailure,
+}: {
+  showPolicy: boolean
+  onStorageFailure: (notice: StorageNotice) => void
+}) {
+  const { t } = useTranslation()
+  const config = useStore(grid, state => state.config)
+  const mode = getLayoutMode(config.layout)
+
+  return (
+    <header className="app-header">
+      <div>
+        <h1 className="brand-title">
+          <svg aria-hidden="true" viewBox="0 0 20 20" className="brand-mark">
+            <path d="M0 0h9v9H0zM11 0h9v9h-9zM0 11h9v9H0zM11 11h9v9h-9z" />
+          </svg>
+          StreamGrid
+        </h1>
+        <p className="brand-subtitle">{t('brand.subtitle')}</p>
+      </div>
+      <div className="header-actions">
+        {showPolicy && (
+          <span className="layout-summary">
+            {t('workspace.layoutSummary', {
+              name: config.id === 'default' ? t('workspace.defaultName') : config.name,
+              columns: config.layout.columns,
+              rows: config.layout.rows,
+              mode: mode === 'fixed' ? t('workspace.fixedLayout') : t('workspace.autoLayout'),
+            })}
+          </span>
+        )}
+        <LanguageControl onStorageFailure={onStorageFailure} />
+        {showPolicy && (
+          <details className="policy-entry" data-testid="policy-entry">
+            <summary>{t('policy.entry')}</summary>
+            <PolicyDocument />
+          </details>
+        )}
+      </div>
+    </header>
+  )
+}
+
+function ConsentGate({
+  declined,
+  onConsent,
+}: {
+  declined: boolean
+  onConsent: (consent: ConsentState) => void
+}) {
+  const { t } = useTranslation()
+
+  return (
+    <main className="consent-main" data-testid="consent-gate">
+      <section className="consent-card" aria-labelledby="consent-title">
+        <h2 id="consent-title">{t('consent.title')}</h2>
+        <p className="consent-intro">{t('consent.intro')}</p>
+        <PolicyDocument />
+        <div className="consent-choice">
+          <p>{t('policy.choice')}</p>
+          <div className="consent-actions">
+            <button type="button" className="consent-agree" onClick={() => onConsent('granted')}>
+              {t('consent.agree')}
+            </button>
+            <button type="button" className="consent-decline" onClick={() => onConsent('declined')}>
+              {t('consent.decline')}
+            </button>
+          </div>
+          {declined && <p className="consent-declined" role="status">{t('consent.declined')}</p>}
+        </div>
+      </section>
+    </main>
+  )
+}
+
+function Workspace() {
+  const { t } = useTranslation()
   const config = useStore(grid, state => state.config)
   const [drafts, setDrafts] = useState<Record<number, Draft>>({})
   const [errors, setErrors] = useState<Record<number, string>>({})
@@ -74,12 +230,23 @@ function App() {
     })
   }
 
+  function errorMessage(error: 'duplicate' | 'fixed-limit' | 'missing-slot'): string {
+    switch (error) {
+      case 'duplicate':
+        return t('workspace.duplicate')
+      case 'fixed-limit':
+        return t('workspace.fixedLimitError')
+      case 'missing-slot':
+        return t('workspace.missingSlot')
+    }
+  }
+
   function submitSlot(event: FormEvent<HTMLFormElement>, slotIndex: number) {
     event.preventDefault()
     const draft = draftFor(slotIndex)
     const videoId = parseYouTubeUrl(draft.url)
     if (!videoId) {
-      setErrors(current => ({ ...current, [slotIndex]: '請輸入有效的 YouTube watch、youtu.be 或 live 網址。' }))
+      setErrors(current => ({ ...current, [slotIndex]: t('workspace.invalidUrl') }))
       return
     }
 
@@ -129,123 +296,140 @@ function App() {
     : { gridTemplateColumns: `repeat(${config.layout.columns}, minmax(200px, 1fr))` }
 
   return (
-    <div className="app-shell">
-      <header className="app-header">
-        <div>
-          <h1 className="brand-title">
-            <svg aria-hidden="true" viewBox="0 0 20 20" className="brand-mark">
-              <path d="M0 0h9v9H0zM11 0h9v9h-9zM0 11h9v9H0zM11 11h9v9h-9z" />
-            </svg>
-            StreamGrid
-          </h1>
-          <p className="brand-subtitle">本機排列 YouTube 串流</p>
+    <main className="app-main" data-testid="workspace">
+      <section className="toolbar" aria-label={t('workspace.layoutSettings')}>
+        <div className="toolbar-fields">
+          <label>
+            {t('workspace.layoutMode')}
+            <select aria-label={t('workspace.layoutMode')} value={mode} onChange={event => updateLayout('mode', event.target.value)}>
+              <option value="fixed">{t('workspace.fixedLayout')}</option>
+              <option value="auto">{t('workspace.autoLayout')}</option>
+            </select>
+          </label>
+          <label>
+            {t('workspace.rows')}
+            <select aria-label={t('workspace.rows')} value={config.layout.rows} onChange={event => updateLayout('rows', event.target.value)}>
+              {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
+            </select>
+          </label>
+          <label>
+            {t('workspace.columns')}
+            <select aria-label={t('workspace.columns')} value={config.layout.columns} onChange={event => updateLayout('columns', event.target.value)}>
+              {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
+            </select>
+          </label>
         </div>
-        <span className="layout-summary">
-          {config.name} · {config.layout.columns} × {config.layout.rows} · {mode === 'fixed' ? '固定' : '自動排列'}
-        </span>
-      </header>
+        <p className="toolbar-status" aria-live="polite">
+          {t('workspace.streamCount', { count: streamCount })}{mode === 'fixed' ? t('workspace.fixedLimit', { count: MAX_FIXED_STREAMS }) : ''}
+        </p>
+      </section>
 
-      <main className="app-main">
-        <section className="toolbar" aria-label="版面設定">
-          <div className="toolbar-fields">
-            <label>
-              版面模式
-              <select aria-label="版面模式" value={mode} onChange={event => updateLayout('mode', event.target.value)}>
-                <option value="fixed">固定版面</option>
-                <option value="auto">自動排列</option>
-              </select>
-            </label>
-            <label>
-              列
-              <select aria-label="列" value={config.layout.rows} onChange={event => updateLayout('rows', event.target.value)}>
-                {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
-              </select>
-            </label>
-            <label>
-              欄
-              <select aria-label="欄" value={config.layout.columns} onChange={event => updateLayout('columns', event.target.value)}>
-                {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
-              </select>
-            </label>
-          </div>
-          <p className="toolbar-status" aria-live="polite">
-            已加入 {streamCount} 路{mode === 'fixed' ? `／固定上限 ${MAX_FIXED_STREAMS} 路` : ''}
-          </p>
+      {performanceWarning && (
+        <div className="notice notice-warning" role="alert" data-testid="performance-warning">
+          {t('workspace.performanceWarning')}
+          <button type="button" onClick={() => setPerformanceWarning(false)}>{t('workspace.closeNotice')}</button>
+        </div>
+      )}
+
+      <p className="grid-hint" role="status">{t('workspace.gridHint')}</p>
+
+      <div className="grid-viewport">
+        <div className="stream-grid" data-testid="stream-grid" style={gridStyle}>
+          {Array.from({ length: slotCount }, (_, slotIndex) => {
+            const streamId = config.slots[slotIndex]
+            const stream = streamId ? config.streams[streamId] : undefined
+            const draft = draftFor(slotIndex)
+            const blocked = mode === 'fixed' && slotIndex >= MAX_FIXED_STREAMS
+            const urlId = `url-${slotIndex}`
+            const nameId = `name-${slotIndex}`
+            return (
+              <article className={`stream-slot${blocked ? ' stream-slot-blocked' : ''}`} data-testid={`grid-slot-${slotIndex + 1}`} key={slotIndex}>
+                <div className="slot-heading">
+                  <span>{t('workspace.slot', { number: slotIndex + 1 })}</span>
+                  {stream && <span className="slot-state">{t('workspace.joined')}</span>}
+                </div>
+                {blocked ? (
+                  <p className="slot-blocked-message">{t('workspace.blocked')}</p>
+                ) : (
+                  <form className="slot-form" onSubmit={event => submitSlot(event, slotIndex)}>
+                    <label htmlFor={urlId}>{t('workspace.youtubeUrl')}</label>
+                    <input
+                      id={urlId}
+                      name={urlId}
+                      type="text"
+                      inputMode="url"
+                      placeholder={t('workspace.urlPlaceholder')}
+                      value={draft.url}
+                      onChange={event => updateDraft(slotIndex, 'url', event.target.value)}
+                      autoComplete="off"
+                    />
+                    <label htmlFor={nameId}>{t('workspace.name')}</label>
+                    <input
+                      id={nameId}
+                      name={nameId}
+                      type="text"
+                      placeholder={t('workspace.namePlaceholder')}
+                      value={draft.name}
+                      onChange={event => updateDraft(slotIndex, 'name', event.target.value)}
+                      maxLength={80}
+                    />
+                    <button type="submit">{stream ? t('workspace.update') : t('workspace.add')}</button>
+                    {errors[slotIndex] && <p className="slot-error" role="alert">{errors[slotIndex]}</p>}
+                  </form>
+                )}
+              </article>
+            )
+          })}
+        </div>
+      </div>
+
+      {config.overflow.length > 0 && (
+        <section className="overflow-panel" aria-label={t('workspace.overflowTitle')}>
+          <h2>{t('workspace.overflowTitle')}</h2>
+          <p>{t('workspace.overflowDescription')}</p>
+          <ul>
+            {config.overflow.map(entry => (
+              <li key={entry.streamId}>{t('workspace.overflowItem', {
+                number: entry.originalSlot + 1,
+                name: config.streams[entry.streamId]?.name ?? t('workspace.unnamedStream'),
+              })}</li>
+            ))}
+          </ul>
         </section>
+      )}
+    </main>
+  )
+}
 
-        {performanceWarning && (
-          <div className="notice notice-warning" role="alert" data-testid="performance-warning">
-            已超過六路串流，較多格位可能影響裝置效能。
-            <button type="button" onClick={() => setPerformanceWarning(false)}>關閉提醒</button>
-          </div>
-        )}
+function App() {
+  const { i18n, t } = useTranslation()
+  const [consent, setConsent] = useState<ConsentState | 'unknown'>(() => readStoredConsent() ?? 'unknown')
+  const [storageNotice, setStorageNotice] = useState<StorageNotice | null>(null)
+  const language = activeLanguage(i18n.resolvedLanguage ?? i18n.language)
 
-        <p className="grid-hint" role="status">每格至少 200 × 200px；視窗較小時可捲動。網址只在本機解析，尚未建立播放器。</p>
+  useEffect(() => {
+    document.documentElement.lang = language
+  }, [language])
 
-        <div className="grid-viewport">
-          <div className="stream-grid" data-testid="stream-grid" style={gridStyle}>
-            {Array.from({ length: slotCount }, (_, slotIndex) => {
-              const streamId = config.slots[slotIndex]
-              const stream = streamId ? config.streams[streamId] : undefined
-              const draft = draftFor(slotIndex)
-              const blocked = mode === 'fixed' && slotIndex >= MAX_FIXED_STREAMS
-              const urlId = `url-${slotIndex}`
-              const nameId = `name-${slotIndex}`
-              return (
-                <article className={`stream-slot${blocked ? ' stream-slot-blocked' : ''}`} data-testid={`grid-slot-${slotIndex + 1}`} key={slotIndex}>
-                  <div className="slot-heading">
-                    <span>第 {slotIndex + 1} 格</span>
-                    {stream && <span className="slot-state">已加入</span>}
-                  </div>
-                  {blocked ? (
-                    <p className="slot-blocked-message">固定版面最多六格可加入串流。</p>
-                  ) : (
-                    <form className="slot-form" onSubmit={event => submitSlot(event, slotIndex)}>
-                      <label htmlFor={urlId}>YouTube 網址</label>
-                      <input
-                        id={urlId}
-                        name={urlId}
-                        type="text"
-                        inputMode="url"
-                        placeholder="watch、youtu.be 或 live"
-                        value={draft.url}
-                        onChange={event => updateDraft(slotIndex, 'url', event.target.value)}
-                        autoComplete="off"
-                      />
-                      <label htmlFor={nameId}>名稱</label>
-                      <input
-                        id={nameId}
-                        name={nameId}
-                        type="text"
-                        placeholder="例如：台北"
-                        value={draft.name}
-                        onChange={event => updateDraft(slotIndex, 'name', event.target.value)}
-                        maxLength={80}
-                      />
-                      <button type="submit">{stream ? '更新這格' : '加入這格'}</button>
-                      {errors[slotIndex] && <p className="slot-error" role="alert">{errors[slotIndex]}</p>}
-                    </form>
-                  )}
-                </article>
-              )
-            })}
-          </div>
+  function handleConsent(nextConsent: ConsentState) {
+    setConsent(nextConsent)
+    if (!writeStoredConsent(nextConsent)) setStorageNotice('consent')
+  }
+
+  return (
+    <div className="app-shell">
+      <AppHeader showPolicy={consent === 'granted'} onStorageFailure={setStorageNotice} />
+      {storageNotice && (
+        <div className="storage-notice" role="status">
+          <span>{storageNotice === 'language' ? t('consent.storageLanguageFailure') : t('consent.storageConsentFailure')}</span>
+          <button type="button" onClick={() => setStorageNotice(null)}>{t('consent.dismissNotice')}</button>
         </div>
-
-        {config.overflow.length > 0 && (
-          <section className="overflow-panel" aria-label="待恢復串流">
-            <h2>待恢復串流</h2>
-            <p>目前格位較少，以下項目保留原位置；擴大版面後會恢復，不會建立暫存播放器。</p>
-            <ul>
-              {config.overflow.map(entry => (
-                <li key={entry.streamId}>
-                  第 {entry.originalSlot + 1} 格：{config.streams[entry.streamId]?.name ?? '未命名串流'}
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
-      </main>
+      )}
+      {consent === 'granted' ? (
+        <Workspace />
+      ) : (
+        <ConsentGate declined={consent === 'declined'} onConsent={handleConsent} />
+      )}
     </div>
   )
 }
