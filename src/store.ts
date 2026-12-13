@@ -334,12 +334,8 @@ function mutePlayersExcept(
   return allMuted
 }
 
-export function toggleAudioSource(playback: Playback, streamId: StreamId): Playback {
-  const nextAudioSource = playback.audioSource === streamId
-    ? null
-    : playback.players.has(streamId)
-      ? streamId
-      : null
+export function setAudioSource(playback: Playback, streamId: StreamId | null): Playback {
+  const nextAudioSource = streamId && playback.players.has(streamId) ? streamId : null
   const observed = new Map<StreamId, boolean>()
   const othersMuted = mutePlayersExcept(playback, nextAudioSource, observed)
 
@@ -369,13 +365,26 @@ export function toggleAudioSource(playback: Playback, streamId: StreamId): Playb
   return { ...playback, audioSource: nextAudioSource }
 }
 
-export function pauseAllPlayback(playback: Playback): Playback {
+export function toggleAudioSource(playback: Playback, streamId: StreamId): Playback {
+  const nextAudioSource = playback.audioSource === streamId ? null : streamId
+  return setAudioSource(playback, nextAudioSource)
+}
+
+export function pausePlaybackExcept(playback: Playback, keepStreamId: StreamId | null): Playback {
   const remaining = new Set<StreamId>()
   for (const streamId of playback.playing) {
+    if (streamId === keepStreamId) {
+      remaining.add(streamId)
+      continue
+    }
     const player = playback.players.get(streamId)
     if (!player || !tryPlayerOperation(() => player.pause())) remaining.add(streamId)
   }
   return { ...playback, playing: remaining }
+}
+
+export function pauseAllPlayback(playback: Playback): Playback {
+  return pausePlaybackExcept(playback, null)
 }
 
 function readMuted(player: Player): boolean | null {

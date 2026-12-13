@@ -358,6 +358,21 @@ select:focus-visible {
   opacity: 0.55;
 }
 
+.fullscreen-button {
+  min-height: 2.25rem;
+  border: 1px solid #52525b;
+  border-radius: 0.25rem;
+  padding: 0.3rem 0.7rem;
+  background: #18181b;
+  color: #f4f4f5;
+  font-weight: 700;
+}
+
+.fullscreen-button:hover {
+  border-color: #2dd4bf;
+  background: #27272a;
+}
+
 .volume-control {
   display: grid;
   grid-template-columns: auto minmax(7rem, 10rem) auto;
@@ -477,6 +492,25 @@ select:focus-visible {
   background: #134e4a;
 }
 
+.slot-fullscreen {
+  display: inline-grid;
+  width: 2rem;
+  height: 2rem;
+  place-items: center;
+  border: 1px solid #52525b;
+  border-radius: 0.25rem;
+  padding: 0;
+  background: #18181b;
+  color: #f4f4f5;
+  font-size: 1.05rem;
+}
+
+.slot-fullscreen:hover,
+.slot-fullscreen[aria-pressed="true"] {
+  border-color: #2dd4bf;
+  background: #134e4a;
+}
+
 .player-region {
   display: grid;
   min-width: 0;
@@ -498,6 +532,51 @@ select:focus-visible {
   height: 100%;
   min-height: 200px;
   border: 0;
+}
+
+.grid-viewport:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  overflow: auto;
+  padding: 1rem;
+  background: #000;
+}
+
+.grid-viewport:fullscreen .stream-grid {
+  width: 100%;
+  min-height: 100%;
+  align-content: center;
+}
+
+.grid-viewport:fullscreen .slot-form,
+.stream-slot:fullscreen .slot-form {
+  display: none;
+}
+
+.stream-slot:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  min-width: 0;
+  min-height: 100vh;
+  border: 0;
+  background: #000;
+}
+
+.stream-slot:fullscreen .player-region {
+  min-height: 0;
+  flex: 1;
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+
+.stream-slot:fullscreen .player-host {
+  height: 100%;
+  min-height: 0;
+  aspect-ratio: auto;
+}
+
+.stream-slot:fullscreen .player-host > div,
+.stream-slot:fullscreen .player-host > iframe {
+  min-height: 0;
 }
 
 .player-status {

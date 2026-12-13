@@ -10,8 +10,10 @@ import {
   getStreamCount,
   MAX_FIXED_STREAMS,
   pauseAllPlayback,
+  pausePlaybackExcept,
   reconcileNativeAudio,
   removeStreamAtSlot,
+  setAudioSource,
   setPlaybackVolume,
   type Configuration,
   type LayoutMode,
@@ -51,6 +53,14 @@ const grid = createGridStore({
 
 type Draft = { url: string; name: string }
 type StorageNotice = 'language' | 'consent'
+type FullscreenTarget = 'grid' | { kind: 'stream'; streamId: string } | null
+
+type StreamFullscreenSession = {
+  streamId: string
+  priorPlaying: Set<string>
+  priorAudioSource: string | null
+  active: boolean
+}
 
 function createDraft(config: Configuration, slotIndex: number): Draft {
   const streamId = config.slots[slotIndex]
@@ -375,8 +385,12 @@ function Workspace() {
   const [drafts, setDrafts] = useState<Record<number, Draft>>({})
   const [errors, setErrors] = useState<Record<number, string>>({})
   const [performanceWarning, setPerformanceWarning] = useState(false)
+  const [fullscreenTarget, setFullscreenTarget] = useState<FullscreenTarget>(null)
+  const [fullscreenNotice, setFullscreenNotice] = useState(false)
   const performanceWarningShown = useRef(false)
   const previousMuted = useRef(new Map<string, boolean>())
+  const gridViewportRef = useRef<HTMLDivElement>(null)
+  const fullscreenSession = useRef<StreamFullscreenSession | null>(null)
   const mode = getLayoutMode(config.layout)
   const slotCount = getGridSlotCount(config)
   const streamCount = getStreamCount(config)
@@ -393,6 +407,97 @@ function Workspace() {
     const interval = window.setInterval(checkNativeAudio, 250)
     return () => window.clearInterval(interval)
   }, [])
+
+  function activateStreamFullscreen(session: StreamFullscreenSession): void {
+    if (session.active || fullscreenSession.current !== session) return
+
+    const currentPlayback = grid.getState().playback
+    const paused = pausePlaybackExcept(currentPlayback, session.streamId)
+    const focused = setAudioSource(
+      paused,
+      session.priorAudioSource === null ? null : session.streamId,
+    )
+    session.active = true
+    grid.setState({ playback: focused })
+    setFullscreenTarget({ kind: 'stream', streamId: session.streamId })
+  }
+
+  function finishStreamFullscreen(session: StreamFullscreenSession): void {
+    if (!session.active) return
+
+    const currentPlayback = grid.getState().playback
+    grid.setState({ playback: setAudioSource(currentPlayback, session.priorAudioSource) })
+    fullscreenSession.current = null
+    setFullscreenTarget(null)
+    if ([...session.priorPlaying].some(streamId => streamId !== session.streamId)) {
+      setFullscreenNotice(true)
+    }
+  }
+
+  useEffect(() => {
+    function handleFullscreenChange() {
+      const element = document.fullscreenElement
+      if (element === gridViewportRef.current) {
+        setFullscreenTarget('grid')
+        return
+      }
+
+      const streamId = element?.getAttribute('data-fullscreen-stream-id')
+      const session = fullscreenSession.current
+      if (streamId && session?.streamId === streamId) {
+        activateStreamFullscreen(session)
+        return
+      }
+
+      if (!element) {
+        if (session?.active) finishStreamFullscreen(session)
+        else fullscreenSession.current = null
+        setFullscreenTarget(null)
+        return
+      }
+
+      setFullscreenTarget(null)
+    }
+
+    document.addEventListener('fullscreenchange', handleFullscreenChange)
+    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange)
+  }, [])
+
+  async function requestGridFullscreen() {
+    const element = gridViewportRef.current
+    if (!element?.requestFullscreen || document.fullscreenElement) return
+
+    try {
+      await element.requestFullscreen()
+    } catch {
+      // A denied request must leave playback and audio state untouched.
+    }
+  }
+
+  async function requestStreamFullscreen(streamId: string, element: HTMLElement | null) {
+    if (!element?.requestFullscreen || document.fullscreenElement || fullscreenSession.current) return
+
+    const currentPlayback = grid.getState().playback
+    const session: StreamFullscreenSession = {
+      streamId,
+      priorPlaying: new Set(currentPlayback.playing),
+      priorAudioSource: currentPlayback.audioSource,
+      active: false,
+    }
+    fullscreenSession.current = session
+    setFullscreenNotice(false)
+
+    try {
+      await element.requestFullscreen()
+    } catch {
+      if (fullscreenSession.current === session) fullscreenSession.current = null
+      return
+    }
+
+    if (fullscreenSession.current === session && document.fullscreenElement === element) {
+      activateStreamFullscreen(session)
+    }
+  }
 
   function draftFor(slotIndex: number): Draft {
     return drafts[slotIndex] ?? createDraft(config, slotIndex)
@@ -536,6 +641,15 @@ function Workspace() {
           >
             {t('workspace.pauseAll')}
           </button>
+          <button
+            type="button"
+            className="fullscreen-button"
+            data-testid="fullscreen-grid"
+            aria-pressed={fullscreenTarget === 'grid'}
+            onClick={() => void requestGridFullscreen()}
+          >
+            {t('workspace.fullscreenGrid')}
+          </button>
           <label className="volume-control">
             <span>{t('workspace.volume')}</span>
             <input
@@ -567,9 +681,16 @@ function Workspace() {
         </div>
       )}
 
+      {fullscreenNotice && (
+        <div className="notice" role="status" data-testid="fullscreen-notice">
+          {t('workspace.fullscreenResumeNotice')}
+          <button type="button" onClick={() => setFullscreenNotice(false)}>{t('workspace.closeNotice')}</button>
+        </div>
+      )}
+
       <p className="grid-hint" role="status">{t('workspace.gridHint')}</p>
 
-      <div className="grid-viewport">
+      <div className="grid-viewport" ref={gridViewportRef}>
         <div className="stream-grid" data-testid="stream-grid" style={gridStyle}>
           {Array.from({ length: slotCount }, (_, slotIndex) => {
             const streamId = config.slots[slotIndex]
@@ -579,12 +700,29 @@ function Workspace() {
             const urlId = `url-${slotIndex}`
             const nameId = `name-${slotIndex}`
             return (
-              <article className={`stream-slot${blocked ? ' stream-slot-blocked' : ''}`} data-testid={`grid-slot-${slotIndex + 1}`} key={stream?.id ?? `empty-${slotIndex}`}>
+              <article
+                className={`stream-slot${blocked ? ' stream-slot-blocked' : ''}`}
+                data-testid={`grid-slot-${slotIndex + 1}`}
+                data-fullscreen-stream-id={stream?.id}
+                key={stream?.id ?? `empty-${slotIndex}`}
+              >
                 <div className="slot-heading">
                   <span>{t('workspace.slot', { number: slotIndex + 1 })}</span>
                   {stream && (
                     <div className="slot-heading-actions">
                       <span className="slot-state">{t('workspace.joined')}</span>
+                      <button
+                        type="button"
+                        className="slot-fullscreen"
+                        aria-pressed={typeof fullscreenTarget === 'object' && fullscreenTarget?.streamId === stream.id}
+                        aria-label={t('workspace.fullscreenSlot', { number: slotIndex + 1 })}
+                        onClick={event => {
+                          const element = event.currentTarget.closest<HTMLElement>('[data-fullscreen-stream-id]')
+                          void requestStreamFullscreen(stream.id, element)
+                        }}
+                      >
+                        ⛶
+                      </button>
                       <button
                         type="button"
                         className={`slot-audio-toggle${playback.audioSource === stream.id ? ' slot-audio-toggle-active' : ''}`}

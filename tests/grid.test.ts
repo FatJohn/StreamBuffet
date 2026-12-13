@@ -6,7 +6,9 @@ import {
   getStreamCount,
   removeStreamAtSlot,
   pauseAllPlayback,
+  pausePlaybackExcept,
   reconcileNativeAudio,
+  setAudioSource,
   setPlaybackVolume,
   toggleAudioSource,
   type Configuration,
@@ -143,6 +145,55 @@ test('全域音量套用所有播放器，全部暫停涵蓋所有播放中格�
   const paused = pauseAllPlayback(withVolume)
   expect(paused.playing).toEqual(new Set())
   expect(calls.slice(-2)).toEqual(['pause', 'pause'])
+})
+
+test('單格全螢幕只暫停其他播放中格子，原本暫停與目標格不會播放', () => {
+  const calls: string[] = []
+  const first = controlledPlayer(true, calls)
+  const target = controlledPlayer(false, calls)
+  const paused = controlledPlayer(true, calls)
+  const playback = {
+    players: new Map([
+      ['stream-first', first.player],
+      ['stream-target', target.player],
+      ['stream-paused', paused.player],
+    ]),
+    playing: new Set(['stream-first', 'stream-target']),
+    audioSource: 'stream-first',
+    volume: 100,
+  }
+
+  const focused = pausePlaybackExcept(playback, 'stream-target')
+
+  expect(focused.playing).toEqual(new Set(['stream-target']))
+  expect(first.player.pause).toHaveBeenCalledTimes(1)
+  expect(target.player.pause).not.toHaveBeenCalled()
+  expect(paused.player.pause).not.toHaveBeenCalled()
+})
+
+test('單格全螢幕有既有音源時切到目標，原先全靜音時維持全靜音', () => {
+  const calls: string[] = []
+  const first = controlledPlayer(false, calls)
+  const target = controlledPlayer(true, calls)
+  const playback = {
+    players: new Map([
+      ['stream-first', first.player],
+      ['stream-target', target.player],
+    ]),
+    playing: new Set<string>(),
+    audioSource: 'stream-first',
+    volume: 100,
+  }
+
+  const focused = setAudioSource(playback, 'stream-target')
+  expect(focused.audioSource).toBe('stream-target')
+  expect(first.muted).toBe(true)
+  expect(target.muted).toBe(false)
+
+  const muted = setAudioSource({ ...focused, audioSource: null }, null)
+  expect(muted.audioSource).toBeNull()
+  expect(first.muted).toBe(true)
+  expect(target.muted).toBe(true)
 })
 
 test('播放器控制失敗時仍繼續其他格，並保留未暫停的格子', () => {
