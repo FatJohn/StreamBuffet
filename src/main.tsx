@@ -9,12 +9,21 @@ import {
   getLayoutMode,
   getStreamCount,
   MAX_FIXED_STREAMS,
+  removeStreamAtSlot,
   type Configuration,
   type LayoutMode,
   updateStreamAtSlot,
 } from './store'
 import { canonicalYouTubeUrl, parseYouTubeUrl } from './youtube'
 import { createGridStore } from './store'
+import {
+  createPlayerRegistry,
+  createYouTubePlayer,
+  isEmbeddingBlockedError,
+  type Player,
+  type PlaybackState,
+  type PlayerError,
+} from './player'
 import {
   readStoredConsent,
   writeStoredConsent,
@@ -204,9 +213,149 @@ function ConsentGate({
   )
 }
 
+function playerStateLabel(t: (key: string) => string, state: PlaybackState): string {
+  switch (state) {
+    case 'buffering':
+      return t('workspace.playerBuffering')
+    case 'playing':
+      return t('workspace.playerPlaying')
+    case 'paused':
+      return t('workspace.playerPaused')
+    case 'ended':
+      return t('workspace.playerEnded')
+    case 'idle':
+    default:
+      return t('workspace.playerWaiting')
+  }
+}
+
+function setGridPlayer(streamId: string, player: Player): void {
+  grid.setState(state => ({
+    playback: {
+      ...state.playback,
+      players: new Map(state.playback.players).set(streamId, player),
+    },
+  }))
+}
+
+function clearGridPlayer(streamId: string, player: Player): void {
+  grid.setState(state => {
+    if (state.playback.players.get(streamId) !== player) return state
+    const players = new Map(state.playback.players)
+    players.delete(streamId)
+    const playing = new Set(state.playback.playing)
+    playing.delete(streamId)
+    return {
+      playback: {
+        ...state.playback,
+        players,
+        playing,
+        audioSource: state.playback.audioSource === streamId ? null : state.playback.audioSource,
+      },
+    }
+  })
+}
+
+function setGridPlaybackState(streamId: string, state: PlaybackState): void {
+  grid.setState(current => {
+    const playing = new Set(current.playback.playing)
+    if (state === 'playing') playing.add(streamId)
+    else playing.delete(streamId)
+    return { playback: { ...current.playback, playing } }
+  })
+}
+
+function StreamPlayer({
+  stream,
+  slotIndex,
+  registry,
+}: {
+  stream: Configuration['streams'][string]
+  slotIndex: number
+  registry: ReturnType<typeof createPlayerRegistry>
+}) {
+  const { t } = useTranslation()
+  const hostRef = useRef<HTMLDivElement>(null)
+  const [state, setState] = useState<PlaybackState>('idle')
+  const [error, setError] = useState<PlayerError | null>(null)
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false)
+  const [retry, setRetry] = useState(0)
+
+  useEffect(() => {
+    let active = true
+    const player = registry.ensure(stream.id, stream.videoId, {
+      onState(nextState) {
+        if (!active) return
+        setState(nextState)
+        setError(null)
+        setAutoplayBlocked(false)
+        setGridPlaybackState(stream.id, nextState)
+      },
+      onError(nextError) {
+        if (!active) return
+        setError(nextError)
+        setAutoplayBlocked(false)
+        setGridPlaybackState(stream.id, 'paused')
+      },
+      onAutoplayBlocked() {
+        if (!active) return
+        setAutoplayBlocked(true)
+      },
+    })
+
+    setGridPlayer(stream.id, player)
+    const host = hostRef.current
+    const mountPoint = host ? document.createElement('div') : null
+    if (host && mountPoint) {
+      host.appendChild(mountPoint)
+      player.mount?.(mountPoint)
+    }
+
+    return () => {
+      active = false
+      registry.release(stream.id, player)
+      clearGridPlayer(stream.id, player)
+      if (mountPoint && host?.contains(mountPoint)) host.removeChild(mountPoint)
+    }
+  }, [registry, retry, stream.id, stream.videoId])
+
+  const blocked = error !== null && isEmbeddingBlockedError(error)
+  const status = error
+    ? blocked ? t('workspace.playerEmbeddingBlocked') : t('workspace.playerLoadFailed')
+    : autoplayBlocked
+      ? t('workspace.playerAutoplayBlocked')
+      : playerStateLabel(t, state)
+
+  return (
+    <div className="player-region">
+      <div className="player-host" data-testid={`player-host-${slotIndex + 1}`}>
+        <div ref={hostRef} />
+      </div>
+      <p className={`player-status${error || autoplayBlocked ? ' player-status-error' : ''}`} role="status">
+        {status}
+      </p>
+      {blocked ? (
+        <a
+          className="player-youtube-link"
+          href={canonicalYouTubeUrl(stream.videoId)}
+          target="_blank"
+          rel="noreferrer"
+        >
+          {t('workspace.openOnYouTube')}
+        </a>
+      ) : (error || autoplayBlocked) ? (
+        <button type="button" className="player-retry" onClick={() => setRetry(value => value + 1)}>
+          {t('workspace.retryPlayer')}
+        </button>
+      ) : null}
+    </div>
+  )
+}
+
 function Workspace() {
   const { t } = useTranslation()
   const config = useStore(grid, state => state.config)
+  const playerRegistry = useRef(createPlayerRegistry(createYouTubePlayer)).current
   const [drafts, setDrafts] = useState<Record<number, Draft>>({})
   const [errors, setErrors] = useState<Record<number, string>>({})
   const [performanceWarning, setPerformanceWarning] = useState(false)
@@ -281,6 +430,23 @@ function Workspace() {
     }
   }
 
+  function removeSlot(slotIndex: number) {
+    const result = removeStreamAtSlot(config, slotIndex)
+    if (!result.changed) return
+
+    grid.setState({ config: result.config })
+    setDrafts(current => {
+      const next = { ...current }
+      delete next[slotIndex]
+      return next
+    })
+    setErrors(current => {
+      const next = { ...current }
+      delete next[slotIndex]
+      return next
+    })
+  }
+
   function updateLayout(field: 'rows' | 'columns' | 'mode', value: string) {
     const nextLayout = {
       rows: field === 'rows' ? Number(value) : config.layout.rows,
@@ -343,7 +509,7 @@ function Workspace() {
             const urlId = `url-${slotIndex}`
             const nameId = `name-${slotIndex}`
             return (
-              <article className={`stream-slot${blocked ? ' stream-slot-blocked' : ''}`} data-testid={`grid-slot-${slotIndex + 1}`} key={slotIndex}>
+              <article className={`stream-slot${blocked ? ' stream-slot-blocked' : ''}`} data-testid={`grid-slot-${slotIndex + 1}`} key={stream?.id ?? `empty-${slotIndex}`}>
                 <div className="slot-heading">
                   <span>{t('workspace.slot', { number: slotIndex + 1 })}</span>
                   {stream && <span className="slot-state">{t('workspace.joined')}</span>}
@@ -351,31 +517,41 @@ function Workspace() {
                 {blocked ? (
                   <p className="slot-blocked-message">{t('workspace.blocked')}</p>
                 ) : (
-                  <form className="slot-form" onSubmit={event => submitSlot(event, slotIndex)}>
-                    <label htmlFor={urlId}>{t('workspace.youtubeUrl')}</label>
-                    <input
-                      id={urlId}
-                      name={urlId}
-                      type="text"
-                      inputMode="url"
-                      placeholder={t('workspace.urlPlaceholder')}
-                      value={draft.url}
-                      onChange={event => updateDraft(slotIndex, 'url', event.target.value)}
-                      autoComplete="off"
-                    />
-                    <label htmlFor={nameId}>{t('workspace.name')}</label>
-                    <input
-                      id={nameId}
-                      name={nameId}
-                      type="text"
-                      placeholder={t('workspace.namePlaceholder')}
-                      value={draft.name}
-                      onChange={event => updateDraft(slotIndex, 'name', event.target.value)}
-                      maxLength={80}
-                    />
-                    <button type="submit">{stream ? t('workspace.update') : t('workspace.add')}</button>
-                    {errors[slotIndex] && <p className="slot-error" role="alert">{errors[slotIndex]}</p>}
-                  </form>
+                  <>
+                    {stream && <StreamPlayer stream={stream} slotIndex={slotIndex} registry={playerRegistry} />}
+                    <form className="slot-form" onSubmit={event => submitSlot(event, slotIndex)}>
+                      <label htmlFor={urlId}>{t('workspace.youtubeUrl')}</label>
+                      <input
+                        id={urlId}
+                        name={urlId}
+                        type="text"
+                        inputMode="url"
+                        placeholder={t('workspace.urlPlaceholder')}
+                        value={draft.url}
+                        onChange={event => updateDraft(slotIndex, 'url', event.target.value)}
+                        autoComplete="off"
+                      />
+                      <label htmlFor={nameId}>{t('workspace.name')}</label>
+                      <input
+                        id={nameId}
+                        name={nameId}
+                        type="text"
+                        placeholder={t('workspace.namePlaceholder')}
+                        value={draft.name}
+                        onChange={event => updateDraft(slotIndex, 'name', event.target.value)}
+                        maxLength={80}
+                      />
+                      <div className="slot-actions">
+                        <button type="submit">{stream ? t('workspace.update') : t('workspace.add')}</button>
+                        {stream && (
+                          <button type="button" className="slot-remove" onClick={() => removeSlot(slotIndex)}>
+                            {t('workspace.remove')}
+                          </button>
+                        )}
+                      </div>
+                      {errors[slotIndex] && <p className="slot-error" role="alert">{errors[slotIndex]}</p>}
+                    </form>
+                  </>
                 )}
               </article>
             )
