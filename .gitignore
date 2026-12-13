@@ -1,0 +1,8 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+.worktrees/
+.agents/HANDOFF.md
+.agents/*.log
+.agents/mutate.py
