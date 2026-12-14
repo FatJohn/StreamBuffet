@@ -283,12 +283,95 @@ select:focus-visible {
 
 .toolbar {
   display: flex;
-  align-items: end;
-  justify-content: space-between;
-  gap: 1rem;
-  padding: 1rem;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  max-height: 80rem;
+  overflow: hidden;
+  padding: 0.75rem;
   border: 1px solid #27272a;
   background: #111113;
+  opacity: 1;
+  transform: translateY(0);
+  transition: max-height 180ms ease, opacity 180ms ease, padding 180ms ease, transform 180ms ease;
+}
+
+.toolbar-hidden {
+  max-height: 0;
+  padding-block: 0;
+  border-color: transparent;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-0.5rem);
+}
+
+.toolbar-section {
+  display: grid;
+  align-content: start;
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 0.25rem 0.65rem;
+  border-left: 1px solid #27272a;
+}
+
+.toolbar-section:first-child {
+  padding-left: 0.25rem;
+  border-left: 0;
+}
+
+.toolbar-section-title {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: #f4f4f5;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.toolbar-section-config {
+  min-width: 10rem;
+}
+
+.toolbar-section-layout {
+  flex: 1 1 19rem;
+}
+
+.toolbar-section-playback,
+.toolbar-section-volume,
+.toolbar-section-edit,
+.toolbar-section-share,
+.toolbar-section-fullscreen {
+  flex: 0 1 auto;
+}
+
+.toolbar-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-height: 2.25rem;
+  border: 1px solid #52525b;
+  border-radius: 0.25rem;
+  padding: 0.3rem 0.65rem;
+  background: #18181b;
+  color: #f4f4f5;
+  font-size: 0.78rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.toolbar-action:hover:not(:disabled),
+.toolbar-action[aria-pressed="true"] {
+  border-color: #2dd4bf;
+  background: #134e4a;
+}
+
+.toolbar-action:disabled,
+.toolbar-action-disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
 .toolbar-fields {
@@ -322,13 +405,14 @@ select:focus-visible {
 }
 
 .toolbar-status {
+  flex-basis: 100%;
   margin: 0;
   white-space: nowrap;
 }
 
 .playback-controls {
   display: flex;
-  align-items: end;
+  align-items: center;
   flex-wrap: wrap;
   gap: 0.75rem;
 }
@@ -339,13 +423,7 @@ select:focus-visible {
 }
 
 .pause-all {
-  min-height: 2.25rem;
-  border: 1px solid #52525b;
-  border-radius: 0.25rem;
-  padding: 0.3rem 0.7rem;
   background: #27272a;
-  color: #f4f4f5;
-  font-weight: 700;
 }
 
 .pause-all:hover:not(:disabled) {
@@ -359,18 +437,7 @@ select:focus-visible {
 }
 
 .fullscreen-button {
-  min-height: 2.25rem;
-  border: 1px solid #52525b;
-  border-radius: 0.25rem;
-  padding: 0.3rem 0.7rem;
   background: #18181b;
-  color: #f4f4f5;
-  font-weight: 700;
-}
-
-.fullscreen-button:hover {
-  border-color: #2dd4bf;
-  background: #27272a;
 }
 
 .volume-control {
@@ -397,6 +464,12 @@ select:focus-visible {
   max-width: 14rem;
   color: #a1a1aa;
   font-size: 0.75rem;
+}
+
+.import-notice {
+  margin: -0.5rem 0 0;
+  color: #fca5a5;
+  font-size: 0.8rem;
 }
 
 .notice {
@@ -453,6 +526,11 @@ select:focus-visible {
   box-shadow: inset 0 0 0 2px rgb(45 212 191 / 30%);
 }
 
+.stream-slot-audio-active {
+  border-color: #2dd4bf;
+  box-shadow: inset 0 0 0 1px rgb(45 212 191 / 55%);
+}
+
 .stream-slot-blocked {
   color: #71717a;
 }
@@ -475,6 +553,10 @@ select:focus-visible {
 
 .slot-drag-handle,
 .slot-primary-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
   min-height: 2rem;
   border: 1px solid #52525b;
   border-radius: 0.25rem;
@@ -487,7 +569,6 @@ select:focus-visible {
 
 .slot-drag-handle {
   cursor: grab;
-  letter-spacing: -0.15em;
 }
 
 .slot-drag-handle:active {
@@ -659,6 +740,10 @@ select:focus-visible {
 }
 
 .slot-form button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
   min-height: 2.3rem;
   border: 1px solid #0f766e;
   border-radius: 0.25rem;
@@ -762,6 +847,19 @@ select:focus-visible {
   .toolbar {
     align-items: flex-start;
     flex-direction: column;
+  }
+
+  .toolbar-section,
+  .toolbar-section:first-child {
+    width: 100%;
+    padding: 0.5rem 0;
+    border-top: 1px solid #27272a;
+    border-left: 0;
+  }
+
+  .toolbar-section:first-child {
+    padding-top: 0.25rem;
+    border-top: 0;
   }
 
   .stream-grid {
