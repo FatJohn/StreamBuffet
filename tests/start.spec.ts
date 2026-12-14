@@ -263,6 +263,80 @@ test('逐格輸入網址、判重並在縮放時保留原位置', async ({ page 
   }
 })
 
+test('主副版面交換格位不重載播放器且音源跟隨原串流', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue()
+      return route.abort()
+    })
+    await page.goto(url)
+    await acceptConsent(page)
+
+    for (let index = 0; index < 4; index += 1) {
+      const slot = page.getByTestId(`grid-slot-${index + 1}`)
+      await slot.getByLabel('YouTube 網址').fill(`https://youtu.be/${String(index).padStart(11, '0')}`)
+      await slot.getByLabel('名稱').fill(`串流 ${index + 1}`)
+      await slot.getByRole('button', { name: '加入這格' }).click()
+    }
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(4)
+
+    await page.getByLabel('主副版面').selectOption('one-plus-three')
+    await expect(page.getByTestId('stream-grid')).toHaveClass(/stream-grid-one-plus-three/)
+    await page.getByTestId('grid-slot-1').getByRole('button', { name: '啟用第 1 格聲音' }).click()
+    await expect(page.getByRole('status').filter({ hasText: '目前聲音：串流 1' })).toBeVisible()
+
+    await page.getByTestId('grid-slot-2').getByRole('button', { name: '設為第 2 格主格' }).click()
+    await expect(page.getByTestId('grid-slot-2')).toHaveAttribute('data-primary', 'true')
+    await expect(page.getByRole('status').filter({ hasText: '目前聲音：串流 1' })).toBeVisible()
+
+    const dragHandle = page.getByTestId('grid-slot-1').getByRole('button', { name: '拖曳第 1 格' })
+    const dropTarget = page.getByTestId('grid-slot-2')
+    const sourceBox = await dragHandle.boundingBox()
+    const targetBox = await dropTarget.boundingBox()
+    expect(sourceBox).not.toBeNull()
+    expect(targetBox).not.toBeNull()
+    if (!sourceBox || !targetBox) throw new Error('Could not measure drag source or target')
+    await page.mouse.move(sourceBox.x + sourceBox.width / 2, sourceBox.y + sourceBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(targetBox.x + targetBox.width / 2, targetBox.y + Math.min(targetBox.height / 2, 100), { steps: 12 })
+    await page.mouse.up()
+    await expect(page.getByTestId('grid-slot-2').getByLabel('名稱')).toHaveValue('串流 1')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('串流 2')
+    await expect(page.getByRole('status').filter({ hasText: '目前聲音：串流 1' })).toBeVisible()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(4)
+
+    await page.getByLabel('主副版面').selectOption('one-plus-five')
+    for (const index of [4, 5]) {
+      const slot = page.getByTestId(`grid-slot-${index + 1}`)
+      await slot.getByLabel('YouTube 網址').fill(`https://youtu.be/${String(index).padStart(11, '0')}`)
+      await slot.getByLabel('名稱').fill(`串流 ${index + 1}`)
+      await slot.getByRole('button', { name: '加入這格' }).click()
+    }
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.filter(player => !player.destroyed).length ?? 0)).toBe(6)
+
+    await page.getByLabel('主副版面').selectOption('one-plus-three')
+    await expect(page.getByRole('region', { name: '待恢復串流' })).toContainText('串流 5')
+    await expect(page.getByRole('region', { name: '待恢復串流' })).toContainText('串流 6')
+    await page.getByLabel('主副版面').selectOption('grid')
+    await page.getByLabel('列').selectOption('2')
+    await page.getByLabel('欄').selectOption('2')
+    await expect(page.getByRole('region', { name: '待恢復串流' })).toContainText('串流 5')
+    await page.getByLabel('欄').selectOption('3')
+    await expect(page.getByRole('region', { name: '待恢復串流' })).toHaveCount(0)
+    await expect(page.getByLabel('名稱')).toHaveCount(6)
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.filter(player => !player.destroyed).length ?? 0)).toBe(6)
+  } finally {
+    await server.close()
+  }
+})
+
 test('自動排列加入第七路時只顯示一次效能提醒', async ({ page }) => {
   await mockYouTubeIframeApi(page)
   const server = await preview({

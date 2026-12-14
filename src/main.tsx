@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client'
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { closestCenter, DndContext, pointerWithin, useDraggable, useDroppable, type CollisionDetection, type DragEndEvent } from '@dnd-kit/core'
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useStore } from 'zustand'
 import {
@@ -7,6 +8,8 @@ import {
   changeLayout,
   getGridSlotCount,
   getLayoutMode,
+  getLayoutVariant,
+  getPrimarySlot,
   getStreamCount,
   MAX_FIXED_STREAMS,
   pauseAllPlayback,
@@ -14,10 +17,13 @@ import {
   reconcileNativeAudio,
   removeStreamAtSlot,
   setAudioSource,
+  setPrimarySlot,
   setPlaybackVolume,
   type Configuration,
   type LayoutMode,
+  type LayoutVariant,
   toggleAudioSource,
+  swapSlots,
   updateStreamAtSlot,
 } from './store'
 import { canonicalYouTubeUrl, parseYouTubeUrl } from './youtube'
@@ -377,6 +383,96 @@ function StreamPlayer({
   )
 }
 
+function SlotDragHandle({ slotIndex, streamId }: { slotIndex: number; streamId: string }) {
+  const { attributes, listeners, setActivatorNodeRef, setNodeRef, isDragging } = useDraggable({
+    id: `drag-slot-${slotIndex}`,
+    data: { slotIndex, streamId },
+  })
+  const { t } = useTranslation()
+  const setHandleRef = (element: HTMLButtonElement | null) => {
+    setNodeRef(element)
+    setActivatorNodeRef(element)
+  }
+
+  return (
+    <button
+      ref={setHandleRef}
+      type="button"
+      className={`slot-drag-handle${isDragging ? ' slot-drag-handle-dragging' : ''}`}
+      aria-label={t('workspace.dragSlot', { number: slotIndex + 1 })}
+      {...listeners}
+      {...attributes}
+    >
+      ⋮⋮
+    </button>
+  )
+}
+
+function DroppableSlot({
+  blocked,
+  children,
+  fullscreenStreamId,
+  primary,
+  slotIndex,
+  style,
+}: {
+  blocked: boolean
+  children: ReactNode
+  fullscreenStreamId?: string
+  primary: boolean
+  slotIndex: number
+  style?: CSSProperties
+}) {
+  const { setNodeRef, isOver } = useDroppable({
+    id: `drop-slot-${slotIndex}`,
+    data: { slotIndex },
+  })
+
+  return (
+    <article
+      ref={setNodeRef}
+      className={`stream-slot${blocked ? ' stream-slot-blocked' : ''}${primary ? ' stream-slot-primary' : ''}${isOver ? ' stream-slot-drop-target' : ''}`}
+      data-testid={`grid-slot-${slotIndex + 1}`}
+      data-fullscreen-stream-id={fullscreenStreamId}
+      data-primary={primary || undefined}
+      style={style}
+    >
+      {children}
+    </article>
+  )
+}
+
+function slotLayoutStyle(
+  variant: LayoutVariant,
+  slotIndex: number,
+  primarySlot: number | null,
+  slotCount: number,
+): CSSProperties | undefined {
+  if (variant === 'grid') return undefined
+  const mainSlot = primarySlot ?? 0
+  if (slotIndex === mainSlot) {
+    return variant === 'one-plus-three'
+      ? { gridColumn: '1', gridRow: '1 / span 3' }
+      : { gridColumn: '1 / span 2', gridRow: '1 / span 2' }
+  }
+
+  const secondaryIndex = Array.from({ length: slotCount }, (_, index) => index)
+    .filter(index => index !== mainSlot)
+    .indexOf(slotIndex)
+  if (variant === 'one-plus-three') {
+    return { gridColumn: '2', gridRow: String(secondaryIndex + 1) }
+  }
+  if (secondaryIndex < 2) {
+    return { gridColumn: '3', gridRow: String(secondaryIndex + 1) }
+  }
+  return { gridColumn: String(secondaryIndex - 1), gridRow: '3' }
+}
+
+const collisionDetectionStrategy: CollisionDetection = args => {
+  const pointerCollisions = pointerWithin(args)
+  return pointerCollisions.length > 0 ? pointerCollisions : closestCenter(args)
+}
+
 function Workspace() {
   const { t } = useTranslation()
   const config = useStore(grid, state => state.config)
@@ -392,8 +488,10 @@ function Workspace() {
   const gridViewportRef = useRef<HTMLDivElement>(null)
   const fullscreenSession = useRef<StreamFullscreenSession | null>(null)
   const mode = getLayoutMode(config.layout)
+  const variant = getLayoutVariant(config.layout)
   const slotCount = getGridSlotCount(config)
   const streamCount = getStreamCount(config)
+  const primarySlot = getPrimarySlot(config)
 
   useEffect(() => {
     const checkNativeAudio = () => {
@@ -587,9 +685,49 @@ function Workspace() {
       rows: field === 'rows' ? Number(value) : config.layout.rows,
       columns: field === 'columns' ? Number(value) : config.layout.columns,
       mode: (field === 'mode' ? value : mode) as LayoutMode,
+      variant,
     }
     grid.setState({ config: changeLayout(config, nextLayout) })
     setErrors({})
+  }
+
+  function updateLayoutVariant(value: string) {
+    const nextVariant = value as LayoutVariant
+    const dimensions = nextVariant === 'one-plus-three'
+      ? { rows: 3, columns: 2 }
+      : nextVariant === 'one-plus-five'
+        ? { rows: 3, columns: 3 }
+        : { rows: config.layout.rows, columns: config.layout.columns }
+    grid.setState({
+      config: changeLayout(config, {
+        ...dimensions,
+        mode: nextVariant === 'grid' ? mode : 'fixed',
+        variant: nextVariant,
+      }),
+    })
+    setErrors({})
+  }
+
+  function setPrimary(slotIndex: number) {
+    grid.setState({ config: setPrimarySlot(grid.getState().config, slotIndex) })
+  }
+
+  function handleDragEnd(event: DragEndEvent) {
+    const from = event.active.data.current?.slotIndex
+    const to = event.over?.data.current?.slotIndex
+    if (typeof from !== 'number' || typeof to !== 'number' || from === to) return
+    const nextConfig = swapSlots(grid.getState().config, from, to)
+    grid.setState({ config: nextConfig })
+    setDrafts(current => {
+      const next = { ...current }
+      const draft = next[from]
+      const targetDraft = next[to]
+      if (targetDraft) next[from] = targetDraft
+      else delete next[from]
+      if (draft) next[to] = draft
+      else delete next[to]
+      return next
+    })
   }
 
   function pauseAll() {
@@ -604,14 +742,32 @@ function Workspace() {
     grid.setState({ playback: toggleAudioSource(grid.getState().playback, streamId) })
   }
 
-  const gridStyle = mode === 'auto'
-    ? { gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }
-    : { gridTemplateColumns: `repeat(${config.layout.columns}, minmax(200px, 1fr))` }
+  const gridStyle: CSSProperties = variant === 'one-plus-three'
+    ? {
+      gridTemplateColumns: 'minmax(400px, 2fr) minmax(200px, 1fr)',
+      gridTemplateRows: 'repeat(3, minmax(200px, 1fr))',
+    }
+    : variant === 'one-plus-five'
+      ? {
+        gridTemplateColumns: 'repeat(3, minmax(200px, 1fr))',
+        gridTemplateRows: 'repeat(3, minmax(200px, 1fr))',
+      }
+      : mode === 'auto'
+        ? { gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }
+        : { gridTemplateColumns: `repeat(${config.layout.columns}, minmax(200px, 1fr))` }
 
   return (
     <main className="app-main" data-testid="workspace">
       <section className="toolbar" aria-label={t('workspace.layoutSettings')}>
         <div className="toolbar-fields">
+          <label>
+            {t('workspace.layoutPreset')}
+            <select aria-label={t('workspace.layoutPreset')} value={variant} onChange={event => updateLayoutVariant(event.target.value)}>
+              <option value="grid">{t('workspace.equalGrid')}</option>
+              <option value="one-plus-three">{t('workspace.onePlusThree')}</option>
+              <option value="one-plus-five">{t('workspace.onePlusFive')}</option>
+            </select>
+          </label>
           <label>
             {t('workspace.layoutMode')}
             <select aria-label={t('workspace.layoutMode')} value={mode} onChange={event => updateLayout('mode', event.target.value)}>
@@ -619,18 +775,22 @@ function Workspace() {
               <option value="auto">{t('workspace.autoLayout')}</option>
             </select>
           </label>
-          <label>
-            {t('workspace.rows')}
-            <select aria-label={t('workspace.rows')} value={config.layout.rows} onChange={event => updateLayout('rows', event.target.value)}>
-              {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
-            </select>
-          </label>
-          <label>
-            {t('workspace.columns')}
-            <select aria-label={t('workspace.columns')} value={config.layout.columns} onChange={event => updateLayout('columns', event.target.value)}>
-              {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
-            </select>
-          </label>
+          {variant === 'grid' && (
+            <>
+              <label>
+                {t('workspace.rows')}
+                <select aria-label={t('workspace.rows')} value={config.layout.rows} onChange={event => updateLayout('rows', event.target.value)}>
+                  {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
+                </select>
+              </label>
+              <label>
+                {t('workspace.columns')}
+                <select aria-label={t('workspace.columns')} value={config.layout.columns} onChange={event => updateLayout('columns', event.target.value)}>
+                  {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
+                </select>
+              </label>
+            </>
+          )}
         </div>
         <div className="playback-controls" aria-label={t('workspace.playbackControls')}>
           <button
@@ -690,20 +850,23 @@ function Workspace() {
 
       <p className="grid-hint" role="status">{t('workspace.gridHint')}</p>
 
-      <div className="grid-viewport" ref={gridViewportRef}>
-        <div className="stream-grid" data-testid="stream-grid" style={gridStyle}>
+      <DndContext collisionDetection={collisionDetectionStrategy} onDragEnd={handleDragEnd}>
+        <div className="grid-viewport" ref={gridViewportRef}>
+          <div className={`stream-grid stream-grid-${variant}`} data-testid="stream-grid" style={gridStyle}>
           {Array.from({ length: slotCount }, (_, slotIndex) => {
             const streamId = config.slots[slotIndex]
             const stream = streamId ? config.streams[streamId] : undefined
             const draft = draftFor(slotIndex)
-            const blocked = mode === 'fixed' && slotIndex >= MAX_FIXED_STREAMS
+            const blocked = mode === 'fixed' && variant === 'grid' && slotIndex >= MAX_FIXED_STREAMS
             const urlId = `url-${slotIndex}`
             const nameId = `name-${slotIndex}`
             return (
-              <article
-                className={`stream-slot${blocked ? ' stream-slot-blocked' : ''}`}
-                data-testid={`grid-slot-${slotIndex + 1}`}
-                data-fullscreen-stream-id={stream?.id}
+              <DroppableSlot
+                blocked={blocked}
+                fullscreenStreamId={stream?.id}
+                primary={variant !== 'grid' && primarySlot === slotIndex}
+                slotIndex={slotIndex}
+                style={slotLayoutStyle(variant, slotIndex, primarySlot, slotCount)}
                 key={stream?.id ?? `empty-${slotIndex}`}
               >
                 <div className="slot-heading">
@@ -711,6 +874,18 @@ function Workspace() {
                   {stream && (
                     <div className="slot-heading-actions">
                       <span className="slot-state">{t('workspace.joined')}</span>
+                      <SlotDragHandle slotIndex={slotIndex} streamId={stream.id} />
+                      {variant !== 'grid' && (
+                        <button
+                          type="button"
+                          className="slot-primary-toggle"
+                          aria-pressed={primarySlot === slotIndex}
+                          aria-label={t('workspace.setPrimary', { number: slotIndex + 1 })}
+                          onClick={() => setPrimary(slotIndex)}
+                        >
+                          {primarySlot === slotIndex ? t('workspace.primary') : t('workspace.setPrimaryShort')}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="slot-fullscreen"
@@ -776,11 +951,12 @@ function Workspace() {
                     </form>
                   </>
                 )}
-              </article>
+              </DroppableSlot>
             )
           })}
+          </div>
         </div>
-      </div>
+      </DndContext>
 
       {config.overflow.length > 0 && (
         <section className="overflow-panel" aria-label={t('workspace.overflowTitle')}>

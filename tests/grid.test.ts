@@ -4,12 +4,15 @@ import {
   changeLayout,
   createGridStore,
   getStreamCount,
+  getPrimarySlot,
   removeStreamAtSlot,
   pauseAllPlayback,
   pausePlaybackExcept,
   reconcileNativeAudio,
   setAudioSource,
   setPlaybackVolume,
+  swapSlots,
+  setPrimarySlot,
   toggleAudioSource,
   type Configuration,
 } from '../src/store'
@@ -96,6 +99,54 @@ test('換位保留串流實例，重開配置不帶入播放狀態', () => {
   expect(createGridStore(saved).getState().playback).toEqual({
     players: new Map(), playing: new Set(), audioSource: null, volume: 100,
   })
+})
+
+test('交換格位只交換位置，主格與串流識別跟著原串流', () => {
+  const first = { id: 'stream-first', videoId: 'abcdefghijk', name: '第一路' }
+  const second = { id: 'stream-second', videoId: 'lmnopqrstuv', name: '第二路' }
+  const third = { id: 'stream-third', videoId: 'mnopqrstuvw', name: '第三路' }
+  const config: Configuration = {
+    id: 'grid', version: 1, name: '客廳',
+    layout: { rows: 3, columns: 3, mode: 'fixed', variant: 'one-plus-five' },
+    slots: [first.id, second.id, third.id, null, null, null],
+    streams: { [first.id]: first, [second.id]: second, [third.id]: third },
+    primarySlot: 0,
+    overflow: [],
+  }
+
+  const selected = setPrimarySlot(config, 1)
+  const swapped = swapSlots(selected, 1, 2)
+
+  expect(getPrimarySlot(swapped)).toBe(2)
+  expect(swapped.slots).toEqual([first.id, third.id, second.id, null, null, null])
+  expect(swapped.streams[swapped.slots[2]!]!.videoId).toBe(second.videoId)
+})
+
+test('1+3 與 1+5 版面保留固定位置並把超額串流放入暫存', () => {
+  const config = sixStreamConfig()
+  const onePlusThree = changeLayout(config, {
+    rows: 3,
+    columns: 2,
+    mode: 'fixed',
+    variant: 'one-plus-three',
+  })
+
+  expect(onePlusThree.layout).toEqual({ rows: 3, columns: 2, mode: 'fixed', variant: 'one-plus-three' })
+  expect(onePlusThree.slots.slice(0, 4)).toEqual(config.slots.slice(0, 4))
+  expect(onePlusThree.overflow).toEqual([
+    { streamId: 'stream-4', originalSlot: 4 },
+    { streamId: 'stream-5', originalSlot: 5 },
+  ])
+
+  const onePlusFive = changeLayout(onePlusThree, {
+    rows: 3,
+    columns: 3,
+    mode: 'fixed',
+    variant: 'one-plus-five',
+  })
+
+  expect(onePlusFive.slots.slice(0, 6)).toEqual(config.slots)
+  expect(onePlusFive.overflow).toEqual([])
 })
 
 test('切換音源先靜音舊格、套用全域音量再解除新格；重按會全靜音', () => {

@@ -4,12 +4,18 @@ import type { Player } from './player'
 export type StreamId = string
 export type SlotIndex = number
 export type LayoutMode = 'fixed' | 'auto'
+export type LayoutVariant = 'grid' | 'one-plus-three' | 'one-plus-five'
 export type Stream = { id: StreamId; videoId: string; name?: string }
 
 export const MAX_FIXED_STREAMS = 6
 export const MAX_LAYOUT_DIMENSION = 3
 
-export type Layout = { rows: number; columns: number; mode?: LayoutMode }
+export type Layout = {
+  rows: number
+  columns: number
+  mode?: LayoutMode
+  variant?: LayoutVariant
+}
 
 export interface Configuration {
   version: 1
@@ -34,42 +40,34 @@ export function getLayoutMode(layout: Layout): LayoutMode {
   return layout.mode ?? 'fixed'
 }
 
+export function getLayoutVariant(layout: Layout): LayoutVariant {
+  return layout.variant ?? 'grid'
+}
+
 export function getLayoutCapacity(layout: Layout): number {
   return clampDimension(layout.rows) * clampDimension(layout.columns)
 }
 
+function getStreamCapacity(layout: Layout): number {
+  switch (getLayoutVariant(layout)) {
+    case 'one-plus-three':
+      return 4
+    case 'one-plus-five':
+      return 6
+    case 'grid':
+    default:
+      return Math.min(getLayoutCapacity(layout), MAX_FIXED_STREAMS)
+  }
+}
+
 export function getGridSlotCount(config: Configuration): number {
+  if (getLayoutVariant(config.layout) !== 'grid') return getStreamCapacity(config.layout)
   if (getLayoutMode(config.layout) === 'fixed') return getLayoutCapacity(config.layout)
   return Math.max(1, config.slots.length, Object.keys(config.streams).length + 1)
 }
 
 export function getStreamCount(config: Configuration): number {
   return Object.keys(config.streams).length
-}
-
-function streamIdsInOrder(config: Configuration): StreamId[] {
-  const ids: StreamId[] = []
-  const seen = new Set<StreamId>()
-
-  for (const streamId of config.slots) {
-    if (streamId && config.streams[streamId] && !seen.has(streamId)) {
-      ids.push(streamId)
-      seen.add(streamId)
-    }
-  }
-
-  for (const entry of [...config.overflow].sort((a, b) => a.originalSlot - b.originalSlot)) {
-    if (config.streams[entry.streamId] && !seen.has(entry.streamId)) {
-      ids.push(entry.streamId)
-      seen.add(entry.streamId)
-    }
-  }
-
-  for (const streamId of Object.keys(config.streams)) {
-    if (!seen.has(streamId)) ids.push(streamId)
-  }
-
-  return ids
 }
 
 function nextStreamId(videoId: string): StreamId {
@@ -88,7 +86,7 @@ function withOverflow(
   layout: Layout,
 ): { slots: (StreamId | null)[]; overflow: Configuration['overflow'] } {
   const mode = getLayoutMode(layout)
-  const capacity = mode === 'fixed' ? Math.min(getLayoutCapacity(layout), MAX_FIXED_STREAMS) : Infinity
+  const capacity = mode === 'fixed' ? getStreamCapacity(layout) : Infinity
   const nextSlots = [...slots]
   const overflow: Configuration['overflow'] = []
 
@@ -102,66 +100,138 @@ function withOverflow(
   return { slots: nextSlots, overflow }
 }
 
+function normalizedLayout(layout: { rows: number; columns: number; mode: LayoutMode; variant?: LayoutVariant }): Layout {
+  const mode = layout.mode
+  const variant = mode === 'auto' ? 'grid' : layout.variant ?? 'grid'
+  if (variant === 'one-plus-three') return { rows: 3, columns: 2, mode: 'fixed', variant }
+  if (variant === 'one-plus-five') return { rows: 3, columns: 3, mode: 'fixed', variant }
+  return { rows: clampDimension(layout.rows), columns: clampDimension(layout.columns), mode }
+}
+
+function streamPositions(config: Configuration): Map<StreamId, SlotIndex> {
+  const positions = new Map<StreamId, SlotIndex>()
+  config.slots.forEach((streamId, slot) => {
+    if (streamId && config.streams[streamId] && !positions.has(streamId)) positions.set(streamId, slot)
+  })
+  for (const entry of [...config.overflow].sort((a, b) => a.originalSlot - b.originalSlot)) {
+    if (config.streams[entry.streamId] && !positions.has(entry.streamId)) {
+      positions.set(entry.streamId, entry.originalSlot)
+    }
+  }
+  let nextPosition = config.slots.length
+  for (const streamId of Object.keys(config.streams)) {
+    if (!positions.has(streamId)) positions.set(streamId, nextPosition++)
+  }
+  return positions
+}
+
+function placeAt(slots: (StreamId | null)[], streamId: StreamId, preferredSlot: SlotIndex): void {
+  while (slots.length <= preferredSlot) slots.push(null)
+  if (slots[preferredSlot] === null) {
+    slots[preferredSlot] = streamId
+    return
+  }
+  const emptySlot = slots.findIndex(slot => slot === null)
+  if (emptySlot >= 0) slots[emptySlot] = streamId
+  else slots.push(streamId)
+}
+
+function normalizeSlots(
+  config: Configuration,
+  layout: Layout,
+): { slots: (StreamId | null)[]; overflow: Configuration['overflow']; primarySlot: SlotIndex | null } {
+  const fixed = getLayoutMode(layout) === 'fixed'
+  const capacity = fixed ? getStreamCapacity(layout) : Infinity
+  const minimumSlots = fixed ? getLayoutCapacity(layout) : config.slots.length
+  const slots: (StreamId | null)[] = Array.from(
+    { length: Math.max(config.slots.length, minimumSlots) },
+    () => null,
+  )
+  const placed = new Set<StreamId>()
+
+  config.slots.forEach((streamId, slot) => {
+    if (!streamId || !config.streams[streamId] || slot >= capacity || placed.has(streamId)) return
+    slots[slot] = streamId
+    placed.add(streamId)
+  })
+
+  const positions = [...streamPositions(config)].sort((a, b) => a[1] - b[1])
+  const overflow: Configuration['overflow'] = []
+  for (const [streamId, preferredSlot] of positions) {
+    if (placed.has(streamId)) continue
+    if (!fixed) {
+      placeAt(slots, streamId, preferredSlot)
+      placed.add(streamId)
+      continue
+    }
+    if (preferredSlot < capacity && slots[preferredSlot] === null) {
+      slots[preferredSlot] = streamId
+      placed.add(streamId)
+      continue
+    }
+    overflow.push({ streamId, originalSlot: preferredSlot })
+  }
+
+  const primarySlot = config.primarySlot !== null
+    && config.primarySlot < capacity
+    && Boolean(slots[config.primarySlot])
+    ? config.primarySlot
+    : getLayoutVariant(layout) !== 'grid'
+      ? slots.findIndex(streamId => streamId !== null)
+      : null
+
+  return {
+    slots,
+    overflow: overflow.sort((a, b) => a.originalSlot - b.originalSlot),
+    primarySlot: primarySlot === -1 ? null : primarySlot,
+  }
+}
+
 export function changeLayout(
   config: Configuration,
-  layout: { rows: number; columns: number; mode: LayoutMode },
+  layout: { rows: number; columns: number; mode: LayoutMode; variant?: LayoutVariant },
 ): Configuration {
-  const nextLayout: Layout = {
-    rows: clampDimension(layout.rows),
-    columns: clampDimension(layout.columns),
-    mode: layout.mode,
-  }
-  const nextSlots = [...config.slots]
-  const knownOverflow = new Map(config.overflow.map(entry => [entry.streamId, entry.originalSlot]))
-  const capacity = nextLayout.mode === 'fixed'
-    ? Math.min(getLayoutCapacity(nextLayout), MAX_FIXED_STREAMS)
-    : Infinity
-
-  for (let index = 0; index < nextSlots.length; index += 1) {
-    const streamId = nextSlots[index]
-    if (streamId && nextLayout.mode === 'fixed' && index >= capacity) {
-      nextSlots[index] = null
-      knownOverflow.set(streamId, index)
-    }
-  }
-
-  const orderedOverflow = [...knownOverflow.entries()].sort((a, b) => a[1] - b[1])
-  for (const [streamId, originalSlot] of orderedOverflow) {
-    if (!config.streams[streamId]) continue
-    const target = nextLayout.mode === 'auto' ? originalSlot : originalSlot
-    if (target < capacity && nextSlots[target] === null) {
-      nextSlots[target] = streamId
-      knownOverflow.delete(streamId)
-    } else if (nextLayout.mode === 'auto') {
-      const appendAt = nextSlots.length
-      nextSlots.push(streamId)
-      knownOverflow.delete(streamId)
-      knownOverflow.set(streamId, appendAt)
-    }
-  }
-
-  for (const streamId of streamIdsInOrder({ ...config, slots: nextSlots, overflow: [] })) {
-    if (nextSlots.includes(streamId)) continue
-    if (nextLayout.mode === 'fixed') {
-      knownOverflow.set(streamId, knownOverflow.get(streamId) ?? nextSlots.length)
-      nextSlots.push(null)
-    } else {
-      nextSlots.push(streamId)
-    }
-  }
-
-  const normalized = withOverflow(nextSlots, config.streams, nextLayout)
-  const overflow = [...knownOverflow.entries()]
-    .filter(([streamId]) => normalized.slots.includes(streamId) === false)
-    .map(([streamId, originalSlot]) => ({ streamId, originalSlot }))
-
+  const nextLayout = normalizedLayout(layout)
+  const normalized = normalizeSlots(config, nextLayout)
   return {
     ...config,
     layout: nextLayout,
     slots: normalized.slots,
-    overflow: [...normalized.overflow, ...overflow]
-      .filter((entry, index, entries) => entries.findIndex(item => item.streamId === entry.streamId) === index)
-      .sort((a, b) => a.originalSlot - b.originalSlot),
+    primarySlot: normalized.primarySlot,
+    overflow: normalized.overflow,
+  }
+}
+
+export function getPrimarySlot(config: Configuration): SlotIndex | null {
+  const capacity = getStreamCapacity(config.layout)
+  if (
+    config.primarySlot !== null
+    && config.primarySlot >= 0
+    && config.primarySlot < capacity
+    && Boolean(config.slots[config.primarySlot])
+  ) return config.primarySlot
+  if (getLayoutVariant(config.layout) === 'grid') return null
+  const firstStream = config.slots.findIndex((streamId, slot) => slot < capacity && streamId !== null)
+  return firstStream === -1 ? null : firstStream
+}
+
+export function setPrimarySlot(config: Configuration, slot: SlotIndex): Configuration {
+  if (slot < 0 || slot >= getStreamCapacity(config.layout) || !config.slots[slot]) return config
+  return { ...config, primarySlot: slot }
+}
+
+export function swapSlots(config: Configuration, from: SlotIndex, to: SlotIndex): Configuration {
+  if (from === to || from < 0 || to < 0 || from >= config.slots.length || to >= config.slots.length) return config
+  const slots = [...config.slots]
+  const streamId = slots[from] ?? null
+  const targetStreamId = slots[to] ?? null
+  slots[from] = targetStreamId
+  slots[to] = streamId
+  const primarySlot = getPrimarySlot(config)
+  return {
+    ...config,
+    slots,
+    primarySlot: primarySlot === from ? to : primarySlot === to ? from : config.primarySlot,
   }
 }
 
