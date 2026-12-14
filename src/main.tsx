@@ -61,22 +61,33 @@ import {
   type PlayerError,
 } from './player'
 import {
+  clearStoredShareWorkspace,
   readStoredConsent,
   readStoredConfigurations,
   readStoredPreferences,
+  readStoredShareWorkspace,
   writeStoredConsent,
   writeStoredConfigurations,
   writeStoredLanguage,
   writeStoredPreferences,
+  writeStoredShareWorkspace,
   type ConsentState,
   type Language,
   type StoredConfigurations,
+  type StoredShareWorkspace,
 } from './storage'
+import {
+  configurationFromShare,
+  encodeShareHash,
+  parseShareHash,
+  SHARE_WORKSPACE_ID,
+  SHARE_WORKSPACE_NAME,
+} from './share'
 import './i18n'
 import './style.css'
 
 type Draft = { url: string; name: string }
-type StorageNotice = 'language' | 'consent' | 'workspace-read' | 'workspace-write' | 'workspace-conflict'
+type StorageNotice = 'language' | 'consent' | 'workspace-read' | 'workspace-write' | 'workspace-conflict' | 'share-read' | 'share-write'
 type FullscreenTarget = 'grid' | { kind: 'stream'; streamId: string } | null
 type FullscreenNotice = 'resume' | 'exit-failure' | null
 type ConfigurationPersistenceResult = 'saved' | 'memory-only' | 'conflict'
@@ -128,6 +139,7 @@ function nextConfigurationId(configurations: Configuration[]): string {
 }
 
 function configurationLabel(config: Configuration, t: (key: string) => string): string {
+  if (config.id === SHARE_WORKSPACE_ID) return t('workspace.sharedWorkspace')
   return config.id === 'default' && config.name === DEFAULT_CONFIGURATION_NAME
     ? t('workspace.defaultName')
     : config.name
@@ -136,16 +148,34 @@ function configurationLabel(config: Configuration, t: (key: string) => string): 
 const storedConfigurations = readStoredConfigurations()
 const storedPreferences = readStoredPreferences()
 const fallbackConfiguration = createDefaultConfiguration()
-const initialConfigurations = storedConfigurations.value?.configurations ?? [fallbackConfiguration]
-const initialConfiguration = storedConfigurations.value
-  ? initialConfigurations.find(configuration => configuration.id === storedConfigurations.value?.activeId)
-    ?? initialConfigurations[0]
+const localConfigurations = storedConfigurations.value?.configurations ?? [fallbackConfiguration]
+const localConfiguration = storedConfigurations.value
+  ? localConfigurations.find(configuration => configuration.id === storedConfigurations.value?.activeId)
+    ?? localConfigurations[0]
     ?? fallbackConfiguration
   : fallbackConfiguration
 const initialConfigurationRevision = storedConfigurations.value?.revision ?? 0
-const initialStorageNotice: StorageNotice | null = storedConfigurations.error || storedPreferences.error
-  ? 'workspace-read'
+const initialShareHash = typeof window === 'undefined' ? { kind: 'empty' as const } : parseShareHash(window.location.hash)
+const storedShareWorkspace = initialShareHash.kind === 'valid'
+  ? readStoredShareWorkspace(initialShareHash.hash)
+  : { value: null as null, error: undefined }
+const initialShareConfiguration = initialShareHash.kind === 'valid'
+  ? storedShareWorkspace.value?.configuration
+    ?? configurationFromShare(initialShareHash.snapshot, SHARE_WORKSPACE_ID, SHARE_WORKSPACE_NAME)
   : null
+const initialShareWorkspace = initialShareHash.kind === 'valid' && initialShareConfiguration
+  ? { hash: initialShareHash.hash, configuration: initialShareConfiguration }
+  : null
+const initialConfigurations = initialShareConfiguration
+  ? [initialShareConfiguration, ...localConfigurations]
+  : localConfigurations
+const initialConfiguration = initialShareConfiguration ?? localConfiguration
+const initialStorageNotice: StorageNotice | null = storedShareWorkspace.error
+  ? 'share-read'
+  : storedConfigurations.error || storedPreferences.error
+    ? 'workspace-read'
+    : null
+const initialShareInputInvalid = initialShareHash.kind === 'invalid'
 
 const grid = createGridStore(initialConfiguration, storedPreferences.value?.volume ?? 100)
 
@@ -611,6 +641,8 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
   const playerRegistry = useRef(createPlayerRegistry(createYouTubePlayer)).current
   const [configurations, setConfigurations] = useState<Configuration[]>(() => initialConfigurations)
   const configurationsRef = useRef(configurations)
+  const localConfigurationsRef = useRef(localConfigurations)
+  const shareWorkspaceRef = useRef(initialShareWorkspace)
   const configurationRevision = useRef(initialConfigurationRevision)
   const configurationPersistenceQueue = useRef(Promise.resolve())
   const [configurationName, setConfigurationName] = useState(config.name)
@@ -621,7 +653,10 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
   const [fullscreenNotice, setFullscreenNotice] = useState<FullscreenNotice>(null)
   const [toolbarVisible, setToolbarVisible] = useState(true)
   const [editMode, setEditMode] = useState(true)
-  const [importNotice, setImportNotice] = useState<string | null>(null)
+  const [importNotice, setImportNotice] = useState<string | null>(() => (
+    initialShareInputInvalid ? t('workspace.shareInvalid') : null
+  ))
+  const [shareLink, setShareLink] = useState<string | null>(null)
   const performanceWarningShown = useRef(storedPreferences.value?.performanceWarningShown ?? false)
   const previousMuted = useRef(new Map<string, boolean>())
   const gridViewportRef = useRef<HTMLDivElement>(null)
@@ -636,6 +671,41 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
   const slotCount = getGridSlotCount(config)
   const streamCount = getStreamCount(config)
   const primarySlot = getPrimarySlot(config)
+  const isTemporaryShareWorkspace = config.id === SHARE_WORKSPACE_ID
+
+  function displayConfigurations(
+    nextLocalConfigurations = localConfigurationsRef.current,
+    nextShareWorkspace = shareWorkspaceRef.current,
+  ): Configuration[] {
+    return nextShareWorkspace
+      ? [nextShareWorkspace.configuration, ...nextLocalConfigurations]
+      : nextLocalConfigurations
+  }
+
+  function persistShareWorkspace(nextConfiguration: Configuration): void {
+    const shareWorkspace = shareWorkspaceRef.current
+    if (!shareWorkspace) return
+
+    shareWorkspaceRef.current = { ...shareWorkspace, configuration: nextConfiguration }
+    const result = writeStoredShareWorkspace({
+      version: 1,
+      hash: shareWorkspace.hash,
+      configuration: nextConfiguration,
+    } satisfies StoredShareWorkspace)
+    if (!result.ok) onStorageFailure('share-write')
+  }
+
+  function leaveShareWorkspace(): void {
+    const shareWorkspace = shareWorkspaceRef.current
+    if (!shareWorkspace) return
+    clearStoredShareWorkspace(shareWorkspace.hash)
+    shareWorkspaceRef.current = null
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href)
+      url.hash = ''
+      window.history.replaceState(null, '', `${url.pathname}${url.search}`)
+    }
+  }
 
   async function persistConfigurationsNow(
     nextConfigurations: Configuration[],
@@ -737,18 +807,23 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
     return true
   }
 
-  async function commitConfiguration(
+  async function commitLocalConfiguration(
     nextConfig: Configuration,
-    nextConfigurations: Configuration[],
+    nextLocalConfigurations: Configuration[],
     shouldResetPlayback: boolean,
+    shouldLeaveShareWorkspace: boolean,
   ): Promise<boolean> {
     if (configurationMutationInFlight.current) return false
     configurationMutationInFlight.current = true
     try {
       if (shouldResetPlayback && !(await resetFullscreenState())) return false
-      if (await persistConfigurations(nextConfigurations, nextConfig.id) === 'conflict') return false
-      configurationsRef.current = nextConfigurations
-      setConfigurations(nextConfigurations)
+      const persistenceResult = await persistConfigurations(nextLocalConfigurations, nextConfig.id)
+      if (persistenceResult === 'conflict') return false
+      if (shouldLeaveShareWorkspace && persistenceResult !== 'saved') return false
+      localConfigurationsRef.current = nextLocalConfigurations
+      if (shouldLeaveShareWorkspace) leaveShareWorkspace()
+      configurationsRef.current = displayConfigurations(nextLocalConfigurations)
+      setConfigurations(configurationsRef.current)
       if (shouldResetPlayback) {
         grid.setState(current => ({
           config: nextConfig,
@@ -764,16 +839,30 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
   }
 
   function updateActiveConfiguration(nextConfig: Configuration): void {
-    const previousConfigurations = configurationsRef.current
-    const previousConfig = grid.getState().config
-    const nextConfigurations = configurationsRef.current.map(configuration => (
+    if (nextConfig.id === SHARE_WORKSPACE_ID) {
+      const shareWorkspace = shareWorkspaceRef.current
+      if (!shareWorkspace) return
+      shareWorkspaceRef.current = { ...shareWorkspace, configuration: nextConfig }
+      configurationsRef.current = displayConfigurations()
+      setConfigurations(configurationsRef.current)
+      grid.setState({ config: nextConfig })
+      persistShareWorkspace(nextConfig)
+      return
+    }
+
+    const previousLocalConfigurations = localConfigurationsRef.current
+    const nextLocalConfigurations = previousLocalConfigurations.map(configuration => (
       configuration.id === nextConfig.id ? nextConfig : configuration
     ))
-    configurationsRef.current = nextConfigurations
-    setConfigurations(nextConfigurations)
+    const previousConfigurations = configurationsRef.current
+    const previousConfig = grid.getState().config
+    localConfigurationsRef.current = nextLocalConfigurations
+    configurationsRef.current = displayConfigurations(nextLocalConfigurations)
+    setConfigurations(configurationsRef.current)
     grid.setState({ config: nextConfig })
-    void persistConfigurations(nextConfigurations, nextConfig.id).then(result => {
+    void persistConfigurations(nextLocalConfigurations, nextConfig.id).then(result => {
       if (result !== 'conflict' || grid.getState().config !== nextConfig) return
+      localConfigurationsRef.current = previousLocalConfigurations
       configurationsRef.current = previousConfigurations
       setConfigurations(previousConfigurations)
       grid.setState({ config: previousConfig })
@@ -786,47 +875,65 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
   async function switchConfiguration(id: string): Promise<void> {
     const nextConfig = configurationsRef.current.find(configuration => configuration.id === id)
     if (!nextConfig || nextConfig.id === grid.getState().config.id) return
-    if (!(await commitConfiguration(nextConfig, configurationsRef.current, true))) return
+    if (nextConfig.id === SHARE_WORKSPACE_ID) {
+      if (!(await resetFullscreenState())) return
+      grid.setState(current => ({ config: nextConfig, playback: resetPlayback(current.playback) }))
+    } else if (!(await commitLocalConfiguration(
+      nextConfig,
+      localConfigurationsRef.current,
+      true,
+      grid.getState().config.id === SHARE_WORKSPACE_ID,
+    ))) return
     setConfigurationName(nextConfig.name)
     setDrafts({})
     setErrors({})
   }
 
   async function addConfiguration(): Promise<void> {
-    const currentConfigurations = configurationsRef.current
+    const currentConfigurations = localConfigurationsRef.current
     const nextConfig = createBlankConfiguration(
       nextConfigurationId(currentConfigurations),
       t('workspace.newConfigurationName'),
     )
-    if (!(await commitConfiguration(nextConfig, [...currentConfigurations, nextConfig], true))) return
+    if (!(await commitLocalConfiguration(
+      nextConfig,
+      [...currentConfigurations, nextConfig],
+      true,
+      grid.getState().config.id === SHARE_WORKSPACE_ID,
+    ))) return
     setConfigurationName(nextConfig.name)
     setDrafts({})
     setErrors({})
   }
 
   async function duplicateConfiguration(): Promise<void> {
-    const currentConfigurations = configurationsRef.current
+    const currentConfigurations = localConfigurationsRef.current
     const currentConfig = grid.getState().config
     const nextConfig = cloneConfiguration(
       currentConfig,
       nextConfigurationId(currentConfigurations),
       `${configurationLabel(currentConfig, t)} ${t('workspace.copySuffix')}`,
     )
-    if (!(await commitConfiguration(nextConfig, [...currentConfigurations, nextConfig], true))) return
+    if (!(await commitLocalConfiguration(
+      nextConfig,
+      [...currentConfigurations, nextConfig],
+      true,
+      currentConfig.id === SHARE_WORKSPACE_ID,
+    ))) return
     setConfigurationName(nextConfig.name)
     setDrafts({})
     setErrors({})
   }
 
   async function deleteConfiguration(): Promise<void> {
-    const currentConfigurations = configurationsRef.current
-    if (currentConfigurations.length <= 1) return
+    const currentConfigurations = localConfigurationsRef.current
+    if (currentConfigurations.length <= 1 || grid.getState().config.id === SHARE_WORKSPACE_ID) return
     const currentConfig = grid.getState().config
     const currentIndex = currentConfigurations.findIndex(configuration => configuration.id === currentConfig.id)
     const nextConfigurations = currentConfigurations.filter(configuration => configuration.id !== currentConfig.id)
     const nextConfig = nextConfigurations[Math.min(Math.max(currentIndex, 0), nextConfigurations.length - 1)]
     if (!nextConfig) return
-    if (!(await commitConfiguration(nextConfig, nextConfigurations, true))) return
+    if (!(await commitLocalConfiguration(nextConfig, nextConfigurations, true, false))) return
     setConfigurationName(nextConfig.name)
     setDrafts({})
     setErrors({})
@@ -839,6 +946,43 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
     if (!name || name === currentConfig.name) return
     updateActiveConfiguration({ ...currentConfig, name })
     setConfigurationName(name)
+  }
+
+  async function saveShareConfiguration(): Promise<void> {
+    if (grid.getState().config.id !== SHARE_WORKSPACE_ID) return
+    const currentConfigurations = localConfigurationsRef.current
+    const currentConfig = grid.getState().config
+    const nextConfig = cloneConfiguration(
+      currentConfig,
+      nextConfigurationId(currentConfigurations),
+      `${configurationLabel(currentConfig, t)} ${t('workspace.copySuffix')}`,
+    )
+    if (!(await commitLocalConfiguration(nextConfig, [...currentConfigurations, nextConfig], true, true))) return
+    setConfigurationName(nextConfig.name)
+    setDrafts({})
+    setErrors({})
+  }
+
+  async function createShareLink(): Promise<void> {
+    try {
+      const url = new URL(window.location.href)
+      url.hash = encodeShareHash(grid.getState().config)
+      const link = url.href
+      setShareLink(link)
+      try {
+        if (!navigator.clipboard?.writeText) {
+          setImportNotice(t('workspace.shareLinkReady'))
+        } else {
+          await navigator.clipboard.writeText(link)
+          setImportNotice(t('workspace.shareCopied'))
+        }
+      } catch {
+        setImportNotice(t('workspace.shareLinkReady'))
+      }
+    } catch {
+      setShareLink(null)
+      setImportNotice(t('workspace.shareTooLarge'))
+    }
   }
 
   function clearToolbarHideTimer(): void {
@@ -1335,11 +1479,16 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
                 type="button"
                 className="toolbar-action"
                 data-testid="delete-configuration"
-                disabled={configurations.length <= 1}
+                disabled={localConfigurationsRef.current.length <= 1 || isTemporaryShareWorkspace}
                 onClick={deleteConfiguration}
               >
                 {t('workspace.deleteConfiguration')}
               </button>
+              {isTemporaryShareWorkspace && (
+                <button type="button" className="toolbar-action" data-testid="save-share-configuration" onClick={() => { void saveShareConfiguration() }}>
+                  {t('workspace.saveShare')}
+                </button>
+              )}
             </div>
           </div>
           <span className="layout-summary">
@@ -1457,10 +1606,16 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
             <Share2 aria-hidden="true" size={16} strokeWidth={1.8} />
             <span>{t('workspace.toolbarShare')}</span>
           </div>
-          <button type="button" className="toolbar-action toolbar-action-disabled" disabled title={t('workspace.shareUnavailable')}>
+          <button type="button" className="toolbar-action" data-testid="share-configuration" onClick={() => { void createShareLink() }}>
             <Share2 aria-hidden="true" size={15} strokeWidth={1.8} />
             <span>{t('workspace.toolbarShare')}</span>
           </button>
+          {shareLink && (
+            <label className="share-link-field">
+              <span>{t('workspace.shareLink')}</span>
+              <input data-testid="share-link" readOnly value={shareLink} onFocus={event => event.currentTarget.select()} />
+            </label>
+          )}
         </div>
 
         <div className="toolbar-section toolbar-section-fullscreen" aria-label={t('workspace.toolbarFullscreen')}>
@@ -1677,7 +1832,11 @@ function App() {
                   ? t('consent.storageWorkspaceReadFailure')
                   : storageNotice === 'workspace-conflict'
                     ? t('consent.storageWorkspaceConflict')
-                  : t('consent.storageWorkspaceWriteFailure')}
+                  : storageNotice === 'share-read'
+                    ? t('consent.storageShareReadFailure')
+                    : storageNotice === 'share-write'
+                      ? t('consent.storageShareFailure')
+                      : t('consent.storageWorkspaceWriteFailure')}
           </span>
           <button type="button" onClick={() => setStorageNotice(null)}>{t('consent.dismissNotice')}</button>
         </div>
