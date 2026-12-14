@@ -136,6 +136,26 @@ async function mockFullscreen(page: Page) {
   })
 }
 
+async function dispatchPaste(page: Page, selector: string, value: string) {
+  await page.evaluate(({ selector: targetSelector, value: text }) => {
+    const target = document.querySelector<HTMLElement>(targetSelector)
+    if (!target) throw new Error(`Missing paste target: ${targetSelector}`)
+    const transfer = new DataTransfer()
+    transfer.setData('text/plain', text)
+    target.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, clipboardData: transfer }))
+  }, { selector, value })
+}
+
+async function dispatchDrop(page: Page, selector: string, value: string) {
+  await page.evaluate(({ selector: targetSelector, value: text }) => {
+    const target = document.querySelector<HTMLElement>(targetSelector)
+    if (!target) throw new Error(`Missing drop target: ${targetSelector}`)
+    const transfer = new DataTransfer()
+    transfer.setData('text/uri-list', text)
+    target.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer }))
+  }, { selector, value })
+}
+
 for (const base of ['/', '/StreamGrid/']) {
   test(`${base} 載入本機靜態入口與安裝資產，不連第三方`, async ({ page, request }) => {
     const server = await preview({
@@ -258,6 +278,142 @@ test('逐格輸入網址、判重並在縮放時保留原位置', async ({ page 
     await page.getByLabel('欄').selectOption('3')
     await expect(page.getByRole('region', { name: '待恢復串流' })).toHaveCount(0)
     expect(unexpected).toEqual([])
+  } finally {
+    await server.close()
+  }
+})
+
+test('觀看工具列閒置、快捷鍵與文字輸入邊界', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await mockFullscreen(page)
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue()
+      return route.abort()
+    })
+    await page.goto(url)
+    await acceptConsent(page)
+
+    const toolbar = page.getByTestId('watch-toolbar')
+    await expect(toolbar).toContainText('配置')
+    await expect(toolbar).toContainText('版面')
+    await expect(toolbar).toContainText('播放')
+    await expect(toolbar).toContainText('音量')
+    await expect(toolbar).toContainText('編輯')
+    await expect(toolbar).toContainText('分享')
+    await expect(toolbar).toContainText('全螢幕')
+    expect(await toolbar.locator('svg').count()).toBeGreaterThan(5)
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    const secondSlot = page.getByTestId('grid-slot-2')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await secondSlot.getByLabel('YouTube 網址').fill('https://youtu.be/aaaaaaaaaaa')
+    await secondSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(2)
+
+    await page.locator('.grid-hint').click()
+    await page.keyboard.press('1')
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([false, true])
+    await expect(firstSlot).toHaveClass(/stream-slot-audio-active/)
+    await page.keyboard.press('M')
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([true, true])
+    await page.keyboard.press('M')
+    await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([false, true])
+
+    await page.keyboard.press('Shift+2')
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.getAttribute('data-fullscreen-stream-id') ?? null)).toBe('stream-aaaaaaaaaaa')
+    await page.keyboard.press('Escape')
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement)).toBeNull()
+    await page.keyboard.press('F')
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe('grid-viewport')
+    await page.keyboard.press('Escape')
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement)).toBeNull()
+
+    const emptyUrl = page.getByTestId('grid-slot-3').getByLabel('YouTube 網址')
+    await emptyUrl.fill('')
+    await emptyUrl.focus()
+    await page.keyboard.type('f')
+    await expect(emptyUrl).toHaveValue('f')
+    await page.keyboard.press('F')
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement)).toBeNull()
+    await page.evaluate(() => {
+      const editable = document.createElement('div')
+      editable.setAttribute('contenteditable', '')
+      editable.dataset.testid = 'contenteditable-shortcut-probe'
+      document.body.append(editable)
+      editable.focus()
+    })
+    await page.keyboard.press('F')
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement)).toBeNull()
+    await page.locator('.grid-hint').click()
+    await page.keyboard.press('A')
+    await expect.poll(() => page.evaluate(() => document.activeElement?.getAttribute('data-input-kind') ?? null)).toBe('url')
+
+    await page.locator('.grid-hint').click()
+    await page.keyboard.press('H')
+    await expect(toolbar).toHaveClass(/toolbar-hidden/)
+    await page.keyboard.press('H')
+    await expect(toolbar).not.toHaveClass(/toolbar-hidden/)
+    await page.mouse.move(24, 24)
+    await page.waitForTimeout(3150)
+    await expect(toolbar).toHaveClass(/toolbar-hidden/)
+    await page.mouse.move(120, 120)
+    await expect(toolbar).not.toHaveClass(/toolbar-hidden/)
+  } finally {
+    await server.close()
+  }
+})
+
+test('貼上與拖入連結填入指定或第一空格，滿格不覆寫', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue()
+      return route.abort()
+    })
+    await page.goto(url)
+    await acceptConsent(page)
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    const secondSlot = page.getByTestId('grid-slot-2')
+    const thirdSlot = page.getByTestId('grid-slot-3')
+    const fourthSlot = page.getByTestId('grid-slot-4')
+    await dispatchPaste(page, '[data-testid="grid-slot-1"]', 'https://youtu.be/bbbbbbbbbbb')
+    await expect(firstSlot.getByLabel('YouTube 網址')).toHaveValue('https://www.youtube.com/watch?v=bbbbbbbbbbb')
+    await dispatchDrop(page, '[data-testid="grid-slot-2"]', 'https://youtu.be/ccccccccccc')
+    await expect(secondSlot.getByLabel('YouTube 網址')).toHaveValue('https://www.youtube.com/watch?v=ccccccccccc')
+
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await secondSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect(page.getByText('已加入 2 路')).toBeVisible()
+
+    await dispatchPaste(page, '.grid-viewport', 'https://example.com/not-youtube')
+    await expect(page.getByTestId('link-import-notice')).toContainText('請輸入有效的 YouTube')
+    await dispatchPaste(page, '.grid-viewport', 'https://youtu.be/ddddddddddd')
+    await expect(thirdSlot.getByLabel('YouTube 網址')).toHaveValue('https://www.youtube.com/watch?v=ddddddddddd')
+    await dispatchDrop(page, '[data-testid="grid-slot-4"]', 'https://youtu.be/eeeeeeeeeee')
+    await expect(fourthSlot.getByLabel('YouTube 網址')).toHaveValue('https://www.youtube.com/watch?v=eeeeeeeeeee')
+
+    await thirdSlot.getByRole('button', { name: '加入這格' }).click()
+    await fourthSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect(page.getByText('已加入 4 路')).toBeVisible()
+
+    await dispatchPaste(page, '.grid-viewport', 'https://youtu.be/ffffffffff1')
+    await expect(page.getByTestId('link-import-notice')).toContainText('沒有空白格位')
+    await expect(firstSlot.getByLabel('YouTube 網址')).toHaveValue('https://www.youtube.com/watch?v=bbbbbbbbbbb')
   } finally {
     await server.close()
   }

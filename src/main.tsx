@@ -1,6 +1,29 @@
 import { createRoot } from 'react-dom/client'
 import { closestCenter, DndContext, pointerWithin, useDraggable, useDroppable, type CollisionDetection, type DragEndEvent } from '@dnd-kit/core'
-import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import {
+  Crown,
+  GripVertical,
+  LayoutGrid,
+  Maximize,
+  Maximize2,
+  Pause,
+  Pencil,
+  Plus,
+  Settings2,
+  Share2,
+  Volume2,
+  VolumeX,
+} from 'lucide-react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ClipboardEvent,
+  type DragEvent,
+  type FormEvent,
+  type ReactNode,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import { useStore } from 'zustand'
 import {
@@ -66,6 +89,32 @@ type StreamFullscreenSession = {
   priorPlaying: Set<string>
   priorAudioSource: string | null
   active: boolean
+}
+
+function isTextEntryTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  return target.matches('input, textarea, select') || target.isContentEditable
+}
+
+function slotIndexFromTarget(target: EventTarget | null): number | null {
+  if (!(target instanceof Element)) return null
+  const slot = target.closest<HTMLElement>('[data-slot-index]')
+  const value = slot?.dataset.slotIndex
+  if (value === undefined) return null
+  const index = Number(value)
+  return Number.isInteger(index) ? index : null
+}
+
+function linkFromTransfer(transfer: DataTransfer): string {
+  const values = [transfer.getData('text/uri-list'), transfer.getData('text/plain')]
+  for (const value of values) {
+    const candidate = value
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .find(line => line && !line.startsWith('#'))
+    if (candidate) return candidate
+  }
+  return ''
 }
 
 function createDraft(config: Configuration, slotIndex: number): Draft {
@@ -403,23 +452,27 @@ function SlotDragHandle({ slotIndex, streamId }: { slotIndex: number; streamId: 
       {...listeners}
       {...attributes}
     >
-      ⋮⋮
+      <GripVertical aria-hidden="true" size={16} strokeWidth={1.8} />
     </button>
   )
 }
 
 function DroppableSlot({
+  audioSource,
   blocked,
   children,
   fullscreenStreamId,
   primary,
+  slotRef,
   slotIndex,
   style,
 }: {
+  audioSource: boolean
   blocked: boolean
   children: ReactNode
   fullscreenStreamId?: string
   primary: boolean
+  slotRef?: (element: HTMLElement | null) => void
   slotIndex: number
   style?: CSSProperties
 }) {
@@ -428,11 +481,17 @@ function DroppableSlot({
     data: { slotIndex },
   })
 
+  function setSlotRef(element: HTMLElement | null): void {
+    setNodeRef(element)
+    slotRef?.(element)
+  }
+
   return (
     <article
-      ref={setNodeRef}
-      className={`stream-slot${blocked ? ' stream-slot-blocked' : ''}${primary ? ' stream-slot-primary' : ''}${isOver ? ' stream-slot-drop-target' : ''}`}
+      ref={setSlotRef}
+      className={`stream-slot${audioSource ? ' stream-slot-audio-active' : ''}${blocked ? ' stream-slot-blocked' : ''}${primary ? ' stream-slot-primary' : ''}${isOver ? ' stream-slot-drop-target' : ''}`}
       data-testid={`grid-slot-${slotIndex + 1}`}
+      data-slot-index={slotIndex}
       data-fullscreen-stream-id={fullscreenStreamId}
       data-primary={primary || undefined}
       style={style}
@@ -483,15 +542,64 @@ function Workspace() {
   const [performanceWarning, setPerformanceWarning] = useState(false)
   const [fullscreenTarget, setFullscreenTarget] = useState<FullscreenTarget>(null)
   const [fullscreenNotice, setFullscreenNotice] = useState(false)
+  const [toolbarVisible, setToolbarVisible] = useState(true)
+  const [editMode, setEditMode] = useState(true)
+  const [importNotice, setImportNotice] = useState<string | null>(null)
   const performanceWarningShown = useRef(false)
   const previousMuted = useRef(new Map<string, boolean>())
   const gridViewportRef = useRef<HTMLDivElement>(null)
   const fullscreenSession = useRef<StreamFullscreenSession | null>(null)
+  const toolbarHideTimer = useRef<number | null>(null)
+  const lastAudioSource = useRef<string | null>(null)
+  const slotRefs = useRef<Record<number, HTMLElement | null>>({})
+  const urlInputRefs = useRef<Record<number, HTMLInputElement | null>>({})
   const mode = getLayoutMode(config.layout)
   const variant = getLayoutVariant(config.layout)
   const slotCount = getGridSlotCount(config)
   const streamCount = getStreamCount(config)
   const primarySlot = getPrimarySlot(config)
+
+  function clearToolbarHideTimer(): void {
+    if (toolbarHideTimer.current === null) return
+    window.clearTimeout(toolbarHideTimer.current)
+    toolbarHideTimer.current = null
+  }
+
+  function scheduleToolbarHide(): void {
+    clearToolbarHideTimer()
+    toolbarHideTimer.current = window.setTimeout(() => {
+      toolbarHideTimer.current = null
+      setToolbarVisible(false)
+    }, 3000)
+  }
+
+  function revealToolbar(): void {
+    setToolbarVisible(true)
+    scheduleToolbarHide()
+  }
+
+  function toggleToolbar(): void {
+    if (toolbarVisible) {
+      clearToolbarHideTimer()
+      setToolbarVisible(false)
+      return
+    }
+    revealToolbar()
+  }
+
+  useEffect(() => {
+    scheduleToolbarHide()
+    const handleMouseMove = () => revealToolbar()
+    window.addEventListener('mousemove', handleMouseMove)
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove)
+      clearToolbarHideTimer()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (playback.audioSource) lastAudioSource.current = playback.audioSource
+  }, [playback.audioSource])
 
   useEffect(() => {
     const checkNativeAudio = () => {
@@ -597,8 +705,136 @@ function Workspace() {
     }
   }
 
+  useEffect(() => {
+    function handleKeyDown(event: globalThis.KeyboardEvent): void {
+      if (event.repeat || isTextEntryTarget(event.target) || event.altKey || event.ctrlKey || event.metaKey) return
+
+      const digit = /^Digit([1-9])$/.exec(event.code)
+      if (digit) {
+        const slotIndex = Number(digit[1]) - 1
+        const streamId = config.slots[slotIndex]
+        if (!streamId || !config.streams[streamId]) return
+        event.preventDefault()
+        if (event.shiftKey) {
+          void requestStreamFullscreen(streamId, slotRefs.current[slotIndex] ?? null)
+        } else {
+          grid.setState({ playback: setAudioSource(grid.getState().playback, streamId) })
+        }
+        return
+      }
+
+      switch (event.key.toLowerCase()) {
+        case 'h':
+          event.preventDefault()
+          toggleToolbar()
+          return
+        case 'm': {
+          if (event.shiftKey) return
+          const currentPlayback = grid.getState().playback
+          const candidate = currentPlayback.audioSource
+            ?? lastAudioSource.current
+            ?? config.slots.find((streamId): streamId is string => Boolean(streamId && config.streams[streamId]))
+            ?? null
+          if (!candidate) return
+          event.preventDefault()
+          grid.setState({
+            playback: currentPlayback.audioSource === candidate
+              ? setAudioSource(currentPlayback, null)
+              : setAudioSource(currentPlayback, candidate),
+          })
+          return
+        }
+        case 'f':
+          event.preventDefault()
+          if (document.fullscreenElement === gridViewportRef.current) void document.exitFullscreen()
+          else void requestGridFullscreen()
+          return
+        case 'a': {
+          event.preventDefault()
+          const slotIndex = firstAvailableSlot()
+          if (slotIndex === null) {
+            setImportNotice(t('workspace.noEmptySlot'))
+          } else {
+            urlInputRefs.current[slotIndex]?.focus()
+          }
+          return
+        }
+        case 'escape':
+          if (document.fullscreenElement) {
+            event.preventDefault()
+            void document.exitFullscreen()
+          }
+          return
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [config, toolbarVisible])
+
   function draftFor(slotIndex: number): Draft {
     return drafts[slotIndex] ?? createDraft(config, slotIndex)
+  }
+
+  function firstAvailableSlot(preferredSlot: number | null = null): number | null {
+    const reservedSlots = new Set(config.overflow.map(entry => entry.originalSlot))
+    const isAvailable = (slotIndex: number) => (
+      !config.slots[slotIndex] && !reservedSlots.has(slotIndex)
+    )
+    if (preferredSlot !== null && preferredSlot >= 0 && preferredSlot < slotCount && isAvailable(preferredSlot)) {
+      return preferredSlot
+    }
+    return Array.from({ length: slotCount }, (_, slotIndex) => slotIndex).find(isAvailable) ?? null
+  }
+
+  function importLink(rawUrl: string, eventTarget: EventTarget | null): void {
+    const videoId = parseYouTubeUrl(rawUrl)
+    if (!videoId) {
+      setImportNotice(t('workspace.invalidUrl'))
+      return
+    }
+
+    const slotIndex = firstAvailableSlot(slotIndexFromTarget(eventTarget))
+    if (slotIndex === null) {
+      setImportNotice(t('workspace.noEmptySlot'))
+      return
+    }
+
+    const draft = draftFor(slotIndex)
+    setDrafts(current => ({
+      ...current,
+      [slotIndex]: { ...draft, url: canonicalYouTubeUrl(videoId) },
+    }))
+    setErrors(current => {
+      if (!current[slotIndex]) return current
+      const next = { ...current }
+      delete next[slotIndex]
+      return next
+    })
+    setImportNotice(null)
+    urlInputRefs.current[slotIndex]?.focus()
+  }
+
+  function handlePaste(event: ClipboardEvent<HTMLDivElement>): void {
+    if (isTextEntryTarget(event.target)) return
+    const rawUrl = linkFromTransfer(event.clipboardData)
+    if (!rawUrl) return
+    event.preventDefault()
+    importLink(rawUrl, event.target)
+  }
+
+  function handleDragOver(event: DragEvent<HTMLDivElement>): void {
+    if (!event.dataTransfer.types.includes('text/plain') && !event.dataTransfer.types.includes('text/uri-list')) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'copy'
+  }
+
+  function handleDrop(event: DragEvent<HTMLDivElement>): void {
+    if (isTextEntryTarget(event.target)) return
+    const rawUrl = linkFromTransfer(event.dataTransfer)
+    if (!rawUrl) return
+    event.preventDefault()
+    importLink(rawUrl, event.target)
   }
 
   function updateDraft(slotIndex: number, field: keyof Draft, value: string) {
@@ -758,58 +994,89 @@ function Workspace() {
 
   return (
     <main className="app-main" data-testid="workspace">
-      <section className="toolbar" aria-label={t('workspace.layoutSettings')}>
-        <div className="toolbar-fields">
-          <label>
-            {t('workspace.layoutPreset')}
-            <select aria-label={t('workspace.layoutPreset')} value={variant} onChange={event => updateLayoutVariant(event.target.value)}>
-              <option value="grid">{t('workspace.equalGrid')}</option>
-              <option value="one-plus-three">{t('workspace.onePlusThree')}</option>
-              <option value="one-plus-five">{t('workspace.onePlusFive')}</option>
-            </select>
-          </label>
-          <label>
-            {t('workspace.layoutMode')}
-            <select aria-label={t('workspace.layoutMode')} value={mode} onChange={event => updateLayout('mode', event.target.value)}>
-              <option value="fixed">{t('workspace.fixedLayout')}</option>
-              <option value="auto">{t('workspace.autoLayout')}</option>
-            </select>
-          </label>
-          {variant === 'grid' && (
-            <>
-              <label>
-                {t('workspace.rows')}
-                <select aria-label={t('workspace.rows')} value={config.layout.rows} onChange={event => updateLayout('rows', event.target.value)}>
-                  {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
-                </select>
-              </label>
-              <label>
-                {t('workspace.columns')}
-                <select aria-label={t('workspace.columns')} value={config.layout.columns} onChange={event => updateLayout('columns', event.target.value)}>
-                  {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
-                </select>
-              </label>
-            </>
-          )}
+      <section
+        className={`toolbar${toolbarVisible ? '' : ' toolbar-hidden'}`}
+        aria-label={t('workspace.layoutSettings')}
+        data-testid="watch-toolbar"
+      >
+        <div className="toolbar-section toolbar-section-config" aria-label={t('workspace.toolbarConfig')}>
+          <div className="toolbar-section-title">
+            <Settings2 aria-hidden="true" size={16} strokeWidth={1.8} />
+            <span>{t('workspace.toolbarConfig')}</span>
+          </div>
+          <span className="layout-summary">
+            {t('workspace.layoutSummary', {
+              name: config.id === 'default' ? t('workspace.defaultName') : config.name,
+              columns: config.layout.columns,
+              rows: config.layout.rows,
+              mode: mode === 'fixed' ? t('workspace.fixedLayout') : t('workspace.autoLayout'),
+            })}
+          </span>
         </div>
-        <div className="playback-controls" aria-label={t('workspace.playbackControls')}>
-          <button
-            type="button"
-            className="pause-all"
-            onClick={pauseAll}
-            disabled={playback.playing.size === 0}
-          >
-            {t('workspace.pauseAll')}
-          </button>
-          <button
-            type="button"
-            className="fullscreen-button"
-            data-testid="fullscreen-grid"
-            aria-pressed={fullscreenTarget === 'grid'}
-            onClick={() => void requestGridFullscreen()}
-          >
-            {t('workspace.fullscreenGrid')}
-          </button>
+
+        <div className="toolbar-section toolbar-section-layout" aria-label={t('workspace.toolbarLayout')}>
+          <div className="toolbar-section-title">
+            <LayoutGrid aria-hidden="true" size={16} strokeWidth={1.8} />
+            <span>{t('workspace.toolbarLayout')}</span>
+          </div>
+          <div className="toolbar-fields">
+            <label>
+              {t('workspace.layoutPreset')}
+              <select aria-label={t('workspace.layoutPreset')} value={variant} onChange={event => updateLayoutVariant(event.target.value)}>
+                <option value="grid">{t('workspace.equalGrid')}</option>
+                <option value="one-plus-three">{t('workspace.onePlusThree')}</option>
+                <option value="one-plus-five">{t('workspace.onePlusFive')}</option>
+              </select>
+            </label>
+            <label>
+              {t('workspace.layoutMode')}
+              <select aria-label={t('workspace.layoutMode')} value={mode} onChange={event => updateLayout('mode', event.target.value)}>
+                <option value="fixed">{t('workspace.fixedLayout')}</option>
+                <option value="auto">{t('workspace.autoLayout')}</option>
+              </select>
+            </label>
+            {variant === 'grid' && (
+              <>
+                <label>
+                  {t('workspace.rows')}
+                  <select aria-label={t('workspace.rows')} value={config.layout.rows} onChange={event => updateLayout('rows', event.target.value)}>
+                    {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
+                  </select>
+                </label>
+                <label>
+                  {t('workspace.columns')}
+                  <select aria-label={t('workspace.columns')} value={config.layout.columns} onChange={event => updateLayout('columns', event.target.value)}>
+                    {[1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}
+                  </select>
+                </label>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="toolbar-section toolbar-section-playback" aria-label={t('workspace.toolbarPlayback')}>
+          <div className="toolbar-section-title">
+            <Pause aria-hidden="true" size={16} strokeWidth={1.8} />
+            <span>{t('workspace.toolbarPlayback')}</span>
+          </div>
+          <div className="playback-controls">
+            <button
+              type="button"
+              className="pause-all toolbar-action"
+              onClick={pauseAll}
+              disabled={playback.playing.size === 0}
+            >
+              <Pause aria-hidden="true" size={15} strokeWidth={1.8} />
+              <span>{t('workspace.pauseAll')}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="toolbar-section toolbar-section-volume" aria-label={t('workspace.toolbarVolume')}>
+          <div className="toolbar-section-title">
+            <Volume2 aria-hidden="true" size={16} strokeWidth={1.8} />
+            <span>{t('workspace.toolbarVolume')}</span>
+          </div>
           <label className="volume-control">
             <span>{t('workspace.volume')}</span>
             <input
@@ -829,10 +1096,61 @@ function Workspace() {
               : t('workspace.noAudioSource')}
           </span>
         </div>
+
+        <div className="toolbar-section toolbar-section-edit" aria-label={t('workspace.toolbarEdit')}>
+          <div className="toolbar-section-title">
+            <Pencil aria-hidden="true" size={16} strokeWidth={1.8} />
+            <span>{t('workspace.toolbarEdit')}</span>
+          </div>
+          <button
+            type="button"
+            className="toolbar-action"
+            data-testid="edit-mode-toggle"
+            aria-pressed={editMode}
+            onClick={() => setEditMode(value => !value)}
+          >
+            <Pencil aria-hidden="true" size={15} strokeWidth={1.8} />
+            <span>{editMode ? t('workspace.hideEditing') : t('workspace.showEditing')}</span>
+          </button>
+        </div>
+
+        <div className="toolbar-section toolbar-section-share" aria-label={t('workspace.toolbarShare')}>
+          <div className="toolbar-section-title">
+            <Share2 aria-hidden="true" size={16} strokeWidth={1.8} />
+            <span>{t('workspace.toolbarShare')}</span>
+          </div>
+          <button type="button" className="toolbar-action toolbar-action-disabled" disabled title={t('workspace.shareUnavailable')}>
+            <Share2 aria-hidden="true" size={15} strokeWidth={1.8} />
+            <span>{t('workspace.toolbarShare')}</span>
+          </button>
+        </div>
+
+        <div className="toolbar-section toolbar-section-fullscreen" aria-label={t('workspace.toolbarFullscreen')}>
+          <div className="toolbar-section-title">
+            <Maximize aria-hidden="true" size={16} strokeWidth={1.8} />
+            <span>{t('workspace.toolbarFullscreen')}</span>
+          </div>
+          <button
+            type="button"
+            className="fullscreen-button toolbar-action"
+            data-testid="fullscreen-grid"
+            aria-pressed={fullscreenTarget === 'grid'}
+            onClick={() => {
+              if (document.fullscreenElement === gridViewportRef.current) void document.exitFullscreen()
+              else void requestGridFullscreen()
+            }}
+          >
+            <Maximize aria-hidden="true" size={15} strokeWidth={1.8} />
+            <span>{t('workspace.fullscreenGrid')}</span>
+          </button>
+        </div>
+
         <p className="toolbar-status" aria-live="polite">
           {t('workspace.streamCount', { count: streamCount })}{mode === 'fixed' ? t('workspace.fixedLimit', { count: MAX_FIXED_STREAMS }) : ''}
         </p>
       </section>
+
+      {importNotice && <p className="import-notice" role="alert" data-testid="link-import-notice">{importNotice}</p>}
 
       {performanceWarning && (
         <div className="notice notice-warning" role="alert" data-testid="performance-warning">
@@ -851,7 +1169,13 @@ function Workspace() {
       <p className="grid-hint" role="status">{t('workspace.gridHint')}</p>
 
       <DndContext collisionDetection={collisionDetectionStrategy} onDragEnd={handleDragEnd}>
-        <div className="grid-viewport" ref={gridViewportRef}>
+        <div
+          className="grid-viewport"
+          ref={gridViewportRef}
+          onPaste={handlePaste}
+          onDragOver={handleDragOver}
+          onDrop={handleDrop}
+        >
           <div className={`stream-grid stream-grid-${variant}`} data-testid="stream-grid" style={gridStyle}>
           {Array.from({ length: slotCount }, (_, slotIndex) => {
             const streamId = config.slots[slotIndex]
@@ -862,9 +1186,11 @@ function Workspace() {
             const nameId = `name-${slotIndex}`
             return (
               <DroppableSlot
+                audioSource={playback.audioSource === stream?.id}
                 blocked={blocked}
                 fullscreenStreamId={stream?.id}
                 primary={variant !== 'grid' && primarySlot === slotIndex}
+                slotRef={element => { slotRefs.current[slotIndex] = element }}
                 slotIndex={slotIndex}
                 style={slotLayoutStyle(variant, slotIndex, primarySlot, slotCount)}
                 key={stream?.id ?? `empty-${slotIndex}`}
@@ -883,7 +1209,8 @@ function Workspace() {
                           aria-label={t('workspace.setPrimary', { number: slotIndex + 1 })}
                           onClick={() => setPrimary(slotIndex)}
                         >
-                          {primarySlot === slotIndex ? t('workspace.primary') : t('workspace.setPrimaryShort')}
+                          <Crown aria-hidden="true" size={14} strokeWidth={1.8} />
+                          <span>{primarySlot === slotIndex ? t('workspace.primary') : t('workspace.setPrimaryShort')}</span>
                         </button>
                       )}
                       <button
@@ -896,7 +1223,7 @@ function Workspace() {
                           void requestStreamFullscreen(stream.id, element)
                         }}
                       >
-                        ⛶
+                        <Maximize2 aria-hidden="true" size={16} strokeWidth={1.8} />
                       </button>
                       <button
                         type="button"
@@ -907,7 +1234,9 @@ function Workspace() {
                           : t('workspace.enableSlotAudio', { number: slotIndex + 1 })}
                         onClick={() => toggleSlotAudio(stream.id)}
                       >
-                        <span aria-hidden="true">{playback.audioSource === stream.id ? '🔊' : '🔇'}</span>
+                        {playback.audioSource === stream.id
+                          ? <Volume2 aria-hidden="true" size={16} strokeWidth={1.8} />
+                          : <VolumeX aria-hidden="true" size={16} strokeWidth={1.8} />}
                       </button>
                     </div>
                   )}
@@ -917,13 +1246,15 @@ function Workspace() {
                 ) : (
                   <>
                     {stream && <StreamPlayer stream={stream} slotIndex={slotIndex} registry={playerRegistry} />}
-                    <form className="slot-form" onSubmit={event => submitSlot(event, slotIndex)}>
+                    <form className="slot-form" hidden={!editMode} onSubmit={event => submitSlot(event, slotIndex)}>
                       <label htmlFor={urlId}>{t('workspace.youtubeUrl')}</label>
                       <input
                         id={urlId}
                         name={urlId}
                         type="text"
                         inputMode="url"
+                        ref={element => { urlInputRefs.current[slotIndex] = element }}
+                        data-input-kind="url"
                         placeholder={t('workspace.urlPlaceholder')}
                         value={draft.url}
                         onChange={event => updateDraft(slotIndex, 'url', event.target.value)}
@@ -940,7 +1271,10 @@ function Workspace() {
                         maxLength={80}
                       />
                       <div className="slot-actions">
-                        <button type="submit">{stream ? t('workspace.update') : t('workspace.add')}</button>
+                        <button type="submit">
+                          {!stream && <Plus aria-hidden="true" size={15} strokeWidth={1.8} />}
+                          <span>{stream ? t('workspace.update') : t('workspace.add')}</span>
+                        </button>
                         {stream && (
                           <button type="button" className="slot-remove" onClick={() => removeSlot(slotIndex)}>
                             {t('workspace.remove')}
