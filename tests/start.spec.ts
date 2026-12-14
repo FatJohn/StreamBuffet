@@ -1,5 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { preview } from 'vite'
+import { encodeShareHash } from '../src/share'
+import type { Configuration } from '../src/store'
 
 declare global {
   interface Window {
@@ -157,6 +159,21 @@ async function dispatchDrop(page: Page, selector: string, value: string) {
     target.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer }))
   }, { selector, value })
 }
+
+const shareSnapshotSource: Configuration = {
+  version: 1,
+  id: 'shared-source',
+  name: '來源配置',
+  layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+  slots: ['stream-share-first', null, 'stream-share-second', null],
+  streams: {
+    'stream-share-first': { id: 'stream-share-first', videoId: 'dQw4w9WgXcQ', name: '分享第一路' },
+    'stream-share-second': { id: 'stream-share-second', videoId: 'aaaaaaaaaaa', name: '分享第二路' },
+  },
+  primarySlot: 2,
+  overflow: [],
+}
+const shareHash = encodeShareHash(shareSnapshotSource)
 
 for (const base of ['/', '/StreamGrid/']) {
   test(`${base} 載入本機靜態入口與安裝資產，不連第三方`, async ({ page, request }) => {
@@ -836,7 +853,7 @@ test('尚未同意時開啟分享入口也不送出 YouTube 請求', async ({ pa
       unexpected.push(request)
       return route.abort()
     })
-    await page.goto(new URL('#share', url).href)
+    await page.goto(new URL(shareHash, url).href)
     await expect(page.getByTestId('consent-gate')).toBeVisible()
     await expect(page.getByTestId('workspace')).toHaveCount(0)
     await page.getByTestId('language-select').selectOption('en')
@@ -844,6 +861,150 @@ test('尚未同意時開啟分享入口也不送出 YouTube 請求', async ({ pa
     await expect(page.getByTestId('consent-gate')).toContainText('You declined')
     await expect(page.getByTestId('workspace')).toHaveCount(0)
     expect(unexpected).toEqual([])
+  } finally {
+    await server.close()
+  }
+})
+
+test('分享連結使用獨立暫存工作區，編輯重整保留且另存不覆寫原配置', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem('share-local-seeded')) return
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+    localStorage.setItem('streamgrid.configurations', JSON.stringify({
+      version: 1,
+      revision: 7,
+      activeId: 'default',
+      configurations: [{
+        version: 1,
+        id: 'default',
+        name: '球賽配置',
+        layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+        slots: ['stream-basketball', null, null, null],
+        streams: {
+          'stream-basketball': { id: 'stream-basketball', videoId: 'bbbbbbbbbbb', name: '球賽原件' },
+        },
+        primarySlot: null,
+        overflow: [],
+      }],
+    }))
+    sessionStorage.setItem('share-local-seeded', '1')
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(new URL(shareHash, url).href)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('__share__')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('分享第一路')
+    await expect(page.getByTestId('grid-slot-2').getByLabel('名稱')).toHaveValue('')
+    const beforeLocalStorage = await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))
+
+    await page.getByTestId('grid-slot-1').getByLabel('名稱').fill('改過的分享路')
+    await page.getByTestId('grid-slot-1').getByRole('button', { name: '更新這格' }).click()
+    await page.reload()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('__share__')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('改過的分享路')
+    expect(await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))).toBe(beforeLocalStorage)
+
+    await page.getByTestId('save-share-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('改過的分享路')
+    expect(await page.evaluate(() => location.hash)).toBe('')
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('streamgrid.configurations') ?? '{}') as {
+      revision?: number
+      activeId?: string
+      configurations?: Array<{ id: string; name: string; streams: Record<string, { name?: string }> }>
+    })
+    expect(stored.revision).toBe(8)
+    expect(stored.activeId).toBe('configuration-1')
+    expect(stored.configurations?.map(configuration => configuration.id)).toEqual(['default', 'configuration-1'])
+    expect(stored.configurations?.[0]?.name).toBe('球賽配置')
+    expect(Object.values(stored.configurations?.[0]?.streams ?? {})[0]?.name).toBe('球賽原件')
+
+    await page.reload()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    await page.getByTestId('share-configuration').click()
+    await expect(page.getByTestId('share-link')).toHaveValue(/#share\/v1\//)
+  } finally {
+    await server.close()
+  }
+})
+
+test('其他 browser context 可由分享 hash 重建，且不讀取本機配置', async ({ browser }) => {
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  try {
+    await mockYouTubeIframeApi(page)
+    await page.addInitScript(() => {
+      localStorage.setItem('streamgrid.consent', 'granted')
+      localStorage.setItem('streamgrid.language', 'zh-Hant')
+    })
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue()
+      return route.abort()
+    })
+    await page.goto(new URL(shareHash, url).href)
+
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('__share__')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('分享第一路')
+    await expect(page.getByTestId('grid-slot-3').getByLabel('名稱')).toHaveValue('分享第二路')
+    expect(await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))).toBeNull()
+  } finally {
+    await context.close()
+    await server.close()
+  }
+})
+
+test('無效分享輸入只提示，不改既有本機配置', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+    localStorage.setItem('streamgrid.configurations', JSON.stringify({
+      version: 1,
+      revision: 3,
+      activeId: 'default',
+      configurations: [{
+        version: 1,
+        id: 'default',
+        name: '球賽配置',
+        layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+        slots: ['stream-basketball', null, null, null],
+        streams: {
+          'stream-basketball': { id: 'stream-basketball', videoId: 'bbbbbbbbbbb', name: '球賽原件' },
+        },
+        primarySlot: null,
+        overflow: [],
+      }],
+    }))
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(new URL('#share/v2/not-a-snapshot', url).href)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    const before = await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))
+    await expect(page.getByTestId('link-import-notice')).toContainText('分享連結無效')
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('球賽原件')
+    expect(await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))).toBe(before)
   } finally {
     await server.close()
   }

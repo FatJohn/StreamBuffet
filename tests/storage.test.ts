@@ -4,8 +4,12 @@ import {
   PREFERENCES_KEY,
   readStoredConfigurations,
   readStoredPreferences,
+  readStoredShareWorkspace,
+  clearStoredShareWorkspace,
+  SHARE_WORKSPACE_KEY,
   writeStoredConfigurations,
   writeStoredPreferences,
+  writeStoredShareWorkspace,
   type StoredConfigurations,
 } from '../src/storage'
 
@@ -16,6 +20,7 @@ function createMemoryStorage() {
     storage: {
       getItem: vi.fn((key: string) => values.get(key) ?? null),
       setItem: vi.fn((key: string, value: string) => values.set(key, value)),
+      removeItem: vi.fn((key: string) => { values.delete(key) }),
     } as unknown as Storage,
   }
 }
@@ -112,4 +117,28 @@ test('localStorage 讀寫失敗時回報 unavailable，呼叫端可維持記憶�
   expect(writeStoredConfigurations(configurationRecord())).toEqual({ ok: false, error: 'unavailable' })
   expect(writeStoredPreferences({ version: 1, volume: 100, performanceWarningShown: false }))
     .toEqual({ ok: false, error: 'unavailable' })
+})
+
+test('分享暫存工作區以 sessionStorage round-trip，且只清除相同 hash', () => {
+  const { storage: localStorage } = createMemoryStorage()
+  const { storage: sessionStorage, values } = createMemoryStorage()
+  vi.stubGlobal('window', { localStorage, sessionStorage })
+  const configuration = {
+    ...configurationRecord().configurations[0]!,
+    id: '__share__',
+    name: '分享工作區',
+  }
+  const stored = { version: 1 as const, hash: '#share/v1/test', configuration }
+
+  expect(writeStoredShareWorkspace(stored)).toEqual({ ok: true })
+  expect(JSON.parse(values.get(SHARE_WORKSPACE_KEY) ?? '')).toEqual(stored)
+  expect(readStoredShareWorkspace(stored.hash)).toEqual({ value: stored })
+  expect(readStoredShareWorkspace('#share/v1/other')).toEqual({ value: null })
+  expect(clearStoredShareWorkspace('#share/v1/other')).toBe(true)
+  expect(values.has(SHARE_WORKSPACE_KEY)).toBe(true)
+  expect(clearStoredShareWorkspace(stored.hash)).toBe(true)
+  expect(values.has(SHARE_WORKSPACE_KEY)).toBe(false)
+
+  sessionStorage.setItem(SHARE_WORKSPACE_KEY, '{not-json')
+  expect(readStoredShareWorkspace(stored.hash)).toEqual({ value: null, error: 'corrupt' })
 })

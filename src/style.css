@@ -397,6 +397,17 @@ select:focus-visible {
   gap: 0.45rem;
 }
 
+.share-link-field {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 15rem;
+}
+
+.share-link-field input {
+  min-width: min(32rem, 60vw);
+  font-size: 0.72rem;
+}
+
 .configuration-name-actions input {
   min-width: 8rem;
   flex: 1 1 8rem;

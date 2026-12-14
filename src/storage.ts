@@ -7,6 +7,7 @@ export type StorageError = 'unavailable' | 'corrupt'
 export const STORAGE_VERSION = 1 as const
 export const CONFIGURATIONS_KEY = 'streamgrid.configurations'
 export const PREFERENCES_KEY = 'streamgrid.preferences'
+export const SHARE_WORKSPACE_KEY = 'streamgrid.share-workspace'
 
 export interface StoredConfigurations {
   version: typeof STORAGE_VERSION
@@ -19,6 +20,12 @@ export interface StoredPreferences {
   version: typeof STORAGE_VERSION
   volume: number
   performanceWarningShown: boolean
+}
+
+export interface StoredShareWorkspace {
+  version: typeof STORAGE_VERSION
+  hash: string
+  configuration: Configuration
 }
 
 export type StorageReadResult<T> = {
@@ -155,11 +162,30 @@ function isStoredPreferences(value: unknown): value is StoredPreferences {
     && typeof value.performanceWarningShown === 'boolean'
 }
 
+function isStoredShareWorkspace(value: unknown): value is StoredShareWorkspace {
+  return isRecord(value)
+    && value.version === STORAGE_VERSION
+    && typeof value.hash === 'string'
+    && value.hash.length > 0
+    && isConfiguration(value.configuration)
+    && value.configuration.id === '__share__'
+}
+
 function getStorage(): Storage | null {
   if (typeof window === 'undefined') return null
 
   try {
     return window.localStorage
+  } catch {
+    return null
+  }
+}
+
+function getSessionStorage(): Storage | null {
+  if (typeof window === 'undefined') return null
+
+  try {
+    return window.sessionStorage
   } catch {
     return null
   }
@@ -178,6 +204,29 @@ function readRaw(key: string): StorageReadResult<string> {
 
 function writeRaw(key: string, value: unknown): StorageWriteResult {
   const storage = getStorage()
+  if (!storage) return { ok: false, error: 'unavailable' }
+
+  try {
+    storage.setItem(key, JSON.stringify(value))
+    return { ok: true }
+  } catch {
+    return { ok: false, error: 'unavailable' }
+  }
+}
+
+function readSessionRaw(key: string): StorageReadResult<string> {
+  const storage = getSessionStorage()
+  if (!storage) return { value: null, error: 'unavailable' }
+
+  try {
+    return { value: storage.getItem(key) }
+  } catch {
+    return { value: null, error: 'unavailable' }
+  }
+}
+
+function writeSessionRaw(key: string, value: unknown): StorageWriteResult {
+  const storage = getSessionStorage()
   if (!storage) return { ok: false, error: 'unavailable' }
 
   try {
@@ -224,6 +273,39 @@ export function readStoredPreferences(): StorageReadResult<StoredPreferences> {
 
 export function writeStoredPreferences(value: StoredPreferences): StorageWriteResult {
   return writeRaw(PREFERENCES_KEY, value)
+}
+
+export function readStoredShareWorkspace(hash: string): StorageReadResult<StoredShareWorkspace> {
+  const raw = readSessionRaw(SHARE_WORKSPACE_KEY)
+  if (raw.error) return { value: null, error: raw.error }
+  if (raw.value === null) return { value: null }
+
+  try {
+    const parsed: unknown = JSON.parse(raw.value)
+    if (!isStoredShareWorkspace(parsed)) return { value: null, error: 'corrupt' }
+    return parsed.hash === hash ? { value: parsed } : { value: null }
+  } catch {
+    return { value: null, error: 'corrupt' }
+  }
+}
+
+export function writeStoredShareWorkspace(value: StoredShareWorkspace): StorageWriteResult {
+  return writeSessionRaw(SHARE_WORKSPACE_KEY, value)
+}
+
+export function clearStoredShareWorkspace(hash: string): boolean {
+  const storage = getSessionStorage()
+  if (!storage) return false
+
+  try {
+    const current = storage.getItem(SHARE_WORKSPACE_KEY)
+    if (current === null) return true
+    const parsed: unknown = JSON.parse(current)
+    if (isStoredShareWorkspace(parsed) && parsed.hash === hash) storage.removeItem(SHARE_WORKSPACE_KEY)
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function readStoredLanguage(): Language | null {
