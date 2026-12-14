@@ -457,6 +457,18 @@ export function pauseAllPlayback(playback: Playback): Playback {
   return pausePlaybackExcept(playback, null)
 }
 
+export function resetPlayback(playback: Playback): Playback {
+  for (const player of playback.players.values()) {
+    tryPlayerOperation(() => player.pause())
+  }
+  return {
+    ...playback,
+    players: new Map(),
+    playing: new Set(),
+    audioSource: null,
+  }
+}
+
 function readMuted(player: Player): boolean | null {
   if (!player.isMuted) return null
   try {
@@ -526,9 +538,9 @@ export function reconcileNativeAudio(
   }
 }
 
-export function createGridStore(config: Configuration) {
+export function createGridStore(config: Configuration, volume = 100) {
   return createStore<{ config: Configuration; playback: Playback }>(() => ({
     config,
-    playback: { players: new Map(), playing: new Set(), audioSource: null, volume: 100 },
+    playback: { players: new Map(), playing: new Set(), audioSource: null, volume: clampPlaybackVolume(volume) },
   }))
 }
