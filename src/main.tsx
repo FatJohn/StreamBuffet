@@ -38,6 +38,7 @@ import {
   pauseAllPlayback,
   pausePlaybackExcept,
   reconcileNativeAudio,
+  resetPlayback,
   removeStreamAtSlot,
   setAudioSource,
   setPrimarySlot,
@@ -61,28 +62,92 @@ import {
 } from './player'
 import {
   readStoredConsent,
+  readStoredConfigurations,
+  readStoredPreferences,
   writeStoredConsent,
+  writeStoredConfigurations,
   writeStoredLanguage,
+  writeStoredPreferences,
   type ConsentState,
   type Language,
+  type StoredConfigurations,
 } from './storage'
 import './i18n'
 import './style.css'
 
-const grid = createGridStore({
-  version: 1,
-  id: 'default',
-  name: '預設配置',
-  layout: { rows: 2, columns: 2, mode: 'fixed' },
-  slots: [null, null, null, null],
-  streams: {},
-  primarySlot: null,
-  overflow: [],
-})
-
 type Draft = { url: string; name: string }
-type StorageNotice = 'language' | 'consent'
+type StorageNotice = 'language' | 'consent' | 'workspace-read' | 'workspace-write' | 'workspace-conflict'
 type FullscreenTarget = 'grid' | { kind: 'stream'; streamId: string } | null
+type FullscreenNotice = 'resume' | 'exit-failure' | null
+type ConfigurationPersistenceResult = 'saved' | 'memory-only' | 'conflict'
+type ConfigurationLockManager = {
+  request<T>(name: string, callback: () => T | PromiseLike<T>): Promise<T>
+}
+
+const DEFAULT_CONFIGURATION_NAME = '預設配置'
+
+function createDefaultConfiguration(): Configuration {
+  return {
+    version: 1,
+    id: 'default',
+    name: DEFAULT_CONFIGURATION_NAME,
+    layout: { rows: 2, columns: 2, mode: 'fixed' },
+    slots: [null, null, null, null],
+    streams: {},
+    primarySlot: null,
+    overflow: [],
+  }
+}
+
+function createBlankConfiguration(id: string, name: string): Configuration {
+  return {
+    ...createDefaultConfiguration(),
+    id,
+    name,
+  }
+}
+
+function cloneConfiguration(config: Configuration, id: string, name: string): Configuration {
+  return {
+    ...config,
+    id,
+    name,
+    layout: { ...config.layout },
+    slots: [...config.slots],
+    streams: Object.fromEntries(
+      Object.entries(config.streams).map(([streamId, stream]) => [streamId, { ...stream }]),
+    ),
+    overflow: config.overflow.map(entry => ({ ...entry })),
+  }
+}
+
+function nextConfigurationId(configurations: Configuration[]): string {
+  let index = 1
+  while (configurations.some(configuration => configuration.id === `configuration-${index}`)) index += 1
+  return `configuration-${index}`
+}
+
+function configurationLabel(config: Configuration, t: (key: string) => string): string {
+  return config.id === 'default' && config.name === DEFAULT_CONFIGURATION_NAME
+    ? t('workspace.defaultName')
+    : config.name
+}
+
+const storedConfigurations = readStoredConfigurations()
+const storedPreferences = readStoredPreferences()
+const fallbackConfiguration = createDefaultConfiguration()
+const initialConfigurations = storedConfigurations.value?.configurations ?? [fallbackConfiguration]
+const initialConfiguration = storedConfigurations.value
+  ? initialConfigurations.find(configuration => configuration.id === storedConfigurations.value?.activeId)
+    ?? initialConfigurations[0]
+    ?? fallbackConfiguration
+  : fallbackConfiguration
+const initialConfigurationRevision = storedConfigurations.value?.revision ?? 0
+const initialStorageNotice: StorageNotice | null = storedConfigurations.error || storedPreferences.error
+  ? 'workspace-read'
+  : null
+
+const grid = createGridStore(initialConfiguration, storedPreferences.value?.volume ?? 100)
 
 type StreamFullscreenSession = {
   streamId: string
@@ -128,6 +193,11 @@ function createDraft(config: Configuration, slotIndex: number): Draft {
 
 function activeLanguage(language: string | undefined): Language {
   return language === 'en' ? 'en' : 'zh-Hant'
+}
+
+function getConfigurationLockManager(): ConfigurationLockManager | null {
+  if (typeof navigator === 'undefined') return null
+  return (navigator as { locks?: ConfigurationLockManager }).locks ?? null
 }
 
 function LanguageControl({ onStorageFailure }: { onStorageFailure: (notice: StorageNotice) => void }) {
@@ -231,7 +301,7 @@ function AppHeader({
         {showPolicy && (
           <span className="layout-summary">
             {t('workspace.layoutSummary', {
-              name: config.id === 'default' ? t('workspace.defaultName') : config.name,
+              name: configurationLabel(config, t),
               columns: config.layout.columns,
               rows: config.layout.rows,
               mode: mode === 'fixed' ? t('workspace.fixedLayout') : t('workspace.autoLayout'),
@@ -335,10 +405,12 @@ function setGridPlaybackState(streamId: string, state: PlaybackState): void {
 }
 
 function StreamPlayer({
+  onPointerEnter,
   stream,
   slotIndex,
   registry,
 }: {
+  onPointerEnter?: () => void
   stream: Configuration['streams'][string]
   slotIndex: number
   registry: ReturnType<typeof createPlayerRegistry>
@@ -408,7 +480,7 @@ function StreamPlayer({
 
   return (
     <div className="player-region">
-      <div className="player-host" data-testid={`player-host-${slotIndex + 1}`}>
+      <div className="player-host" data-testid={`player-host-${slotIndex + 1}`} onPointerEnter={onPointerEnter}>
         <div ref={hostRef} />
       </div>
       <p className={`player-status${error || autoplayBlocked ? ' player-status-error' : ''}`} role="status">
@@ -532,23 +604,29 @@ const collisionDetectionStrategy: CollisionDetection = args => {
   return pointerCollisions.length > 0 ? pointerCollisions : closestCenter(args)
 }
 
-function Workspace() {
+function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNotice) => void }) {
   const { t } = useTranslation()
   const config = useStore(grid, state => state.config)
   const playback = useStore(grid, state => state.playback)
   const playerRegistry = useRef(createPlayerRegistry(createYouTubePlayer)).current
+  const [configurations, setConfigurations] = useState<Configuration[]>(() => initialConfigurations)
+  const configurationsRef = useRef(configurations)
+  const configurationRevision = useRef(initialConfigurationRevision)
+  const configurationPersistenceQueue = useRef(Promise.resolve())
+  const [configurationName, setConfigurationName] = useState(config.name)
   const [drafts, setDrafts] = useState<Record<number, Draft>>({})
   const [errors, setErrors] = useState<Record<number, string>>({})
   const [performanceWarning, setPerformanceWarning] = useState(false)
   const [fullscreenTarget, setFullscreenTarget] = useState<FullscreenTarget>(null)
-  const [fullscreenNotice, setFullscreenNotice] = useState(false)
+  const [fullscreenNotice, setFullscreenNotice] = useState<FullscreenNotice>(null)
   const [toolbarVisible, setToolbarVisible] = useState(true)
   const [editMode, setEditMode] = useState(true)
   const [importNotice, setImportNotice] = useState<string | null>(null)
-  const performanceWarningShown = useRef(false)
+  const performanceWarningShown = useRef(storedPreferences.value?.performanceWarningShown ?? false)
   const previousMuted = useRef(new Map<string, boolean>())
   const gridViewportRef = useRef<HTMLDivElement>(null)
   const fullscreenSession = useRef<StreamFullscreenSession | null>(null)
+  const configurationMutationInFlight = useRef(false)
   const toolbarHideTimer = useRef<number | null>(null)
   const lastAudioSource = useRef<string | null>(null)
   const slotRefs = useRef<Record<number, HTMLElement | null>>({})
@@ -558,6 +636,210 @@ function Workspace() {
   const slotCount = getGridSlotCount(config)
   const streamCount = getStreamCount(config)
   const primarySlot = getPrimarySlot(config)
+
+  async function persistConfigurationsNow(
+    nextConfigurations: Configuration[],
+    activeId: string,
+  ): Promise<ConfigurationPersistenceResult> {
+    const locks = getConfigurationLockManager()
+    if (!locks) {
+      onStorageFailure('workspace-write')
+      return 'memory-only'
+    }
+
+    try {
+      return await locks.request('streamgrid-configurations', async () => {
+        const current = readStoredConfigurations()
+        if (current.error === 'unavailable') {
+          onStorageFailure('workspace-write')
+          return 'memory-only'
+        }
+        if (current.error === 'corrupt' && configurationRevision.current > 0) {
+          onStorageFailure('workspace-conflict')
+          return 'conflict'
+        }
+        if (current.value && current.value.revision !== configurationRevision.current) {
+          onStorageFailure('workspace-conflict')
+          return 'conflict'
+        }
+        if (!current.value && !current.error && configurationRevision.current !== 0) {
+          onStorageFailure('workspace-conflict')
+          return 'conflict'
+        }
+
+        const revision = current.value?.revision ?? configurationRevision.current
+        const result = writeStoredConfigurations({
+          version: 1,
+          revision: revision + 1,
+          activeId,
+          configurations: nextConfigurations,
+        } satisfies StoredConfigurations)
+        if (!result.ok) {
+          onStorageFailure('workspace-write')
+          return 'memory-only'
+        }
+        configurationRevision.current = revision + 1
+        return 'saved'
+      })
+    } catch {
+      onStorageFailure('workspace-write')
+      return 'memory-only'
+    }
+  }
+
+  function persistConfigurations(
+    nextConfigurations: Configuration[],
+    activeId: string,
+  ): Promise<ConfigurationPersistenceResult> {
+    const queued = configurationPersistenceQueue.current.then(() => (
+      persistConfigurationsNow(nextConfigurations, activeId)
+    ))
+    configurationPersistenceQueue.current = queued.then(() => undefined, () => undefined)
+    return queued
+  }
+
+  function persistPreferences(volume: number, warningShown = performanceWarningShown.current): void {
+    const result = writeStoredPreferences({
+      version: 1,
+      volume,
+      performanceWarningShown: warningShown,
+    })
+    if (!result.ok) onStorageFailure('workspace-write')
+  }
+
+  async function resetFullscreenState(): Promise<boolean> {
+    if (document.fullscreenElement) {
+      let timeoutId: number | null = null
+      try {
+        const exitResult = document.exitFullscreen().then(
+          () => 'exited' as const,
+          () => 'failed' as const,
+        )
+        const timeoutResult = new Promise<'timeout'>(resolve => {
+          timeoutId = window.setTimeout(() => resolve('timeout'), 1000)
+        })
+        const outcome = await Promise.race([exitResult, timeoutResult])
+        if (outcome !== 'exited' || document.fullscreenElement) {
+          setFullscreenNotice('exit-failure')
+          return false
+        }
+      } catch {
+        setFullscreenNotice('exit-failure')
+        return false
+      } finally {
+        if (timeoutId !== null) window.clearTimeout(timeoutId)
+      }
+    }
+
+    fullscreenSession.current = null
+    setFullscreenTarget(null)
+    setFullscreenNotice(null)
+    return true
+  }
+
+  async function commitConfiguration(
+    nextConfig: Configuration,
+    nextConfigurations: Configuration[],
+    shouldResetPlayback: boolean,
+  ): Promise<boolean> {
+    if (configurationMutationInFlight.current) return false
+    configurationMutationInFlight.current = true
+    try {
+      if (shouldResetPlayback && !(await resetFullscreenState())) return false
+      if (await persistConfigurations(nextConfigurations, nextConfig.id) === 'conflict') return false
+      configurationsRef.current = nextConfigurations
+      setConfigurations(nextConfigurations)
+      if (shouldResetPlayback) {
+        grid.setState(current => ({
+          config: nextConfig,
+          playback: resetPlayback(current.playback),
+        }))
+      } else {
+        grid.setState({ config: nextConfig })
+      }
+      return true
+    } finally {
+      configurationMutationInFlight.current = false
+    }
+  }
+
+  function updateActiveConfiguration(nextConfig: Configuration): void {
+    const previousConfigurations = configurationsRef.current
+    const previousConfig = grid.getState().config
+    const nextConfigurations = configurationsRef.current.map(configuration => (
+      configuration.id === nextConfig.id ? nextConfig : configuration
+    ))
+    configurationsRef.current = nextConfigurations
+    setConfigurations(nextConfigurations)
+    grid.setState({ config: nextConfig })
+    void persistConfigurations(nextConfigurations, nextConfig.id).then(result => {
+      if (result !== 'conflict' || grid.getState().config !== nextConfig) return
+      configurationsRef.current = previousConfigurations
+      setConfigurations(previousConfigurations)
+      grid.setState({ config: previousConfig })
+      setConfigurationName(previousConfig.name)
+      setDrafts({})
+      setErrors({})
+    })
+  }
+
+  async function switchConfiguration(id: string): Promise<void> {
+    const nextConfig = configurationsRef.current.find(configuration => configuration.id === id)
+    if (!nextConfig || nextConfig.id === grid.getState().config.id) return
+    if (!(await commitConfiguration(nextConfig, configurationsRef.current, true))) return
+    setConfigurationName(nextConfig.name)
+    setDrafts({})
+    setErrors({})
+  }
+
+  async function addConfiguration(): Promise<void> {
+    const currentConfigurations = configurationsRef.current
+    const nextConfig = createBlankConfiguration(
+      nextConfigurationId(currentConfigurations),
+      t('workspace.newConfigurationName'),
+    )
+    if (!(await commitConfiguration(nextConfig, [...currentConfigurations, nextConfig], true))) return
+    setConfigurationName(nextConfig.name)
+    setDrafts({})
+    setErrors({})
+  }
+
+  async function duplicateConfiguration(): Promise<void> {
+    const currentConfigurations = configurationsRef.current
+    const currentConfig = grid.getState().config
+    const nextConfig = cloneConfiguration(
+      currentConfig,
+      nextConfigurationId(currentConfigurations),
+      `${configurationLabel(currentConfig, t)} ${t('workspace.copySuffix')}`,
+    )
+    if (!(await commitConfiguration(nextConfig, [...currentConfigurations, nextConfig], true))) return
+    setConfigurationName(nextConfig.name)
+    setDrafts({})
+    setErrors({})
+  }
+
+  async function deleteConfiguration(): Promise<void> {
+    const currentConfigurations = configurationsRef.current
+    if (currentConfigurations.length <= 1) return
+    const currentConfig = grid.getState().config
+    const currentIndex = currentConfigurations.findIndex(configuration => configuration.id === currentConfig.id)
+    const nextConfigurations = currentConfigurations.filter(configuration => configuration.id !== currentConfig.id)
+    const nextConfig = nextConfigurations[Math.min(Math.max(currentIndex, 0), nextConfigurations.length - 1)]
+    if (!nextConfig) return
+    if (!(await commitConfiguration(nextConfig, nextConfigurations, true))) return
+    setConfigurationName(nextConfig.name)
+    setDrafts({})
+    setErrors({})
+  }
+
+  function renameConfiguration(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault()
+    const currentConfig = grid.getState().config
+    const name = configurationName.trim()
+    if (!name || name === currentConfig.name) return
+    updateActiveConfiguration({ ...currentConfig, name })
+    setConfigurationName(name)
+  }
 
   function clearToolbarHideTimer(): void {
     if (toolbarHideTimer.current === null) return
@@ -636,7 +918,7 @@ function Workspace() {
     fullscreenSession.current = null
     setFullscreenTarget(null)
     if ([...session.priorPlaying].some(streamId => streamId !== session.streamId)) {
-      setFullscreenNotice(true)
+      setFullscreenNotice('resume')
     }
   }
 
@@ -691,7 +973,7 @@ function Workspace() {
       active: false,
     }
     fullscreenSession.current = session
-    setFullscreenNotice(false)
+    setFullscreenNotice(null)
 
     try {
       await element.requestFullscreen()
@@ -861,24 +1143,25 @@ function Workspace() {
 
   function submitSlot(event: FormEvent<HTMLFormElement>, slotIndex: number) {
     event.preventDefault()
-    const draft = draftFor(slotIndex)
+    const currentConfig = grid.getState().config
+    const draft = drafts[slotIndex] ?? createDraft(currentConfig, slotIndex)
     const videoId = parseYouTubeUrl(draft.url)
     if (!videoId) {
       setErrors(current => ({ ...current, [slotIndex]: t('workspace.invalidUrl') }))
       return
     }
 
-    const streamId = config.slots[slotIndex]
+    const streamId = currentConfig.slots[slotIndex]
     const result = streamId
-      ? updateStreamAtSlot(config, slotIndex, videoId, draft.name)
-      : addStreamToConfig(config, videoId, draft.name, slotIndex)
+      ? updateStreamAtSlot(currentConfig, slotIndex, videoId, draft.name)
+      : addStreamToConfig(currentConfig, videoId, draft.name, slotIndex)
 
     if (!result.changed) {
       setErrors(current => ({ ...current, [slotIndex]: errorMessage(result.error) }))
       return
     }
 
-    grid.setState({ config: result.config })
+    updateActiveConfiguration(result.config)
     setErrors(current => {
       const next = { ...current }
       delete next[slotIndex]
@@ -896,14 +1179,15 @@ function Workspace() {
     if (!performanceWarningShown.current && streamCount <= MAX_FIXED_STREAMS && getStreamCount(result.config) > MAX_FIXED_STREAMS) {
       performanceWarningShown.current = true
       setPerformanceWarning(true)
+      persistPreferences(grid.getState().playback.volume, true)
     }
   }
 
   function removeSlot(slotIndex: number) {
-    const result = removeStreamAtSlot(config, slotIndex)
+    const result = removeStreamAtSlot(grid.getState().config, slotIndex)
     if (!result.changed) return
 
-    grid.setState({ config: result.config })
+    updateActiveConfiguration(result.config)
     setDrafts(current => {
       const next = { ...current }
       delete next[slotIndex]
@@ -917,35 +1201,38 @@ function Workspace() {
   }
 
   function updateLayout(field: 'rows' | 'columns' | 'mode', value: string) {
+    const currentConfig = grid.getState().config
+    const currentMode = getLayoutMode(currentConfig.layout)
+    const currentVariant = getLayoutVariant(currentConfig.layout)
     const nextLayout = {
-      rows: field === 'rows' ? Number(value) : config.layout.rows,
-      columns: field === 'columns' ? Number(value) : config.layout.columns,
-      mode: (field === 'mode' ? value : mode) as LayoutMode,
-      variant,
+      rows: field === 'rows' ? Number(value) : currentConfig.layout.rows,
+      columns: field === 'columns' ? Number(value) : currentConfig.layout.columns,
+      mode: (field === 'mode' ? value : currentMode) as LayoutMode,
+      variant: currentVariant,
     }
-    grid.setState({ config: changeLayout(config, nextLayout) })
+    updateActiveConfiguration(changeLayout(currentConfig, nextLayout))
     setErrors({})
   }
 
   function updateLayoutVariant(value: string) {
+    const currentConfig = grid.getState().config
+    const currentMode = getLayoutMode(currentConfig.layout)
     const nextVariant = value as LayoutVariant
     const dimensions = nextVariant === 'one-plus-three'
       ? { rows: 3, columns: 2 }
       : nextVariant === 'one-plus-five'
         ? { rows: 3, columns: 3 }
-        : { rows: config.layout.rows, columns: config.layout.columns }
-    grid.setState({
-      config: changeLayout(config, {
-        ...dimensions,
-        mode: nextVariant === 'grid' ? mode : 'fixed',
-        variant: nextVariant,
-      }),
-    })
+        : { rows: currentConfig.layout.rows, columns: currentConfig.layout.columns }
+    updateActiveConfiguration(changeLayout(currentConfig, {
+      ...dimensions,
+      mode: nextVariant === 'grid' ? currentMode : 'fixed',
+      variant: nextVariant,
+    }))
     setErrors({})
   }
 
   function setPrimary(slotIndex: number) {
-    grid.setState({ config: setPrimarySlot(grid.getState().config, slotIndex) })
+    updateActiveConfiguration(setPrimarySlot(grid.getState().config, slotIndex))
   }
 
   function handleDragEnd(event: DragEndEvent) {
@@ -953,7 +1240,7 @@ function Workspace() {
     const to = event.over?.data.current?.slotIndex
     if (typeof from !== 'number' || typeof to !== 'number' || from === to) return
     const nextConfig = swapSlots(grid.getState().config, from, to)
-    grid.setState({ config: nextConfig })
+    updateActiveConfiguration(nextConfig)
     setDrafts(current => {
       const next = { ...current }
       const draft = next[from]
@@ -971,7 +1258,9 @@ function Workspace() {
   }
 
   function changeVolume(value: string) {
-    grid.setState({ playback: setPlaybackVolume(grid.getState().playback, Number(value)) })
+    const nextPlayback = setPlaybackVolume(grid.getState().playback, Number(value))
+    grid.setState({ playback: nextPlayback })
+    persistPreferences(nextPlayback.volume)
   }
 
   function toggleSlotAudio(streamId: string) {
@@ -993,7 +1282,7 @@ function Workspace() {
         : { gridTemplateColumns: `repeat(${config.layout.columns}, minmax(200px, 1fr))` }
 
   return (
-    <main className="app-main" data-testid="workspace">
+    <main className="app-main" data-testid="workspace" onMouseMove={revealToolbar}>
       <section
         className={`toolbar${toolbarVisible ? '' : ' toolbar-hidden'}`}
         aria-label={t('workspace.layoutSettings')}
@@ -1004,9 +1293,58 @@ function Workspace() {
             <Settings2 aria-hidden="true" size={16} strokeWidth={1.8} />
             <span>{t('workspace.toolbarConfig')}</span>
           </div>
+          <div className="configuration-manager">
+            <label>
+              {t('workspace.configuration')}
+              <select
+                aria-label={t('workspace.configuration')}
+                data-testid="configuration-select"
+                value={config.id}
+              onChange={event => { void switchConfiguration(event.target.value) }}
+              >
+                {configurations.map(configuration => (
+                  <option key={configuration.id} value={configuration.id}>
+                    {configurationLabel(configuration, t)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <form className="configuration-name-form" onSubmit={renameConfiguration}>
+              <label htmlFor="configuration-name">{t('workspace.configurationName')}</label>
+              <div className="configuration-name-actions">
+                <input
+                  id="configuration-name"
+                  data-testid="configuration-name"
+                  value={configurationName}
+                  maxLength={80}
+                  onChange={event => setConfigurationName(event.target.value)}
+                />
+                <button type="submit" className="toolbar-action" data-testid="rename-configuration">
+                  {t('workspace.renameConfiguration')}
+                </button>
+              </div>
+            </form>
+            <div className="configuration-actions">
+              <button type="button" className="toolbar-action" data-testid="new-configuration" onClick={addConfiguration}>
+                {t('workspace.newConfiguration')}
+              </button>
+              <button type="button" className="toolbar-action" data-testid="duplicate-configuration" onClick={duplicateConfiguration}>
+                {t('workspace.duplicateConfiguration')}
+              </button>
+              <button
+                type="button"
+                className="toolbar-action"
+                data-testid="delete-configuration"
+                disabled={configurations.length <= 1}
+                onClick={deleteConfiguration}
+              >
+                {t('workspace.deleteConfiguration')}
+              </button>
+            </div>
+          </div>
           <span className="layout-summary">
             {t('workspace.layoutSummary', {
-              name: config.id === 'default' ? t('workspace.defaultName') : config.name,
+              name: configurationLabel(config, t),
               columns: config.layout.columns,
               rows: config.layout.rows,
               mode: mode === 'fixed' ? t('workspace.fixedLayout') : t('workspace.autoLayout'),
@@ -1161,8 +1499,8 @@ function Workspace() {
 
       {fullscreenNotice && (
         <div className="notice" role="status" data-testid="fullscreen-notice">
-          {t('workspace.fullscreenResumeNotice')}
-          <button type="button" onClick={() => setFullscreenNotice(false)}>{t('workspace.closeNotice')}</button>
+          {fullscreenNotice === 'exit-failure' ? t('workspace.fullscreenExitFailure') : t('workspace.fullscreenResumeNotice')}
+          <button type="button" onClick={() => setFullscreenNotice(null)}>{t('workspace.closeNotice')}</button>
         </div>
       )}
 
@@ -1193,7 +1531,7 @@ function Workspace() {
                 slotRef={element => { slotRefs.current[slotIndex] = element }}
                 slotIndex={slotIndex}
                 style={slotLayoutStyle(variant, slotIndex, primarySlot, slotCount)}
-                key={stream?.id ?? `empty-${slotIndex}`}
+                key={`${config.id}:${stream?.id ?? `empty-${slotIndex}`}`}
               >
                 <div className="slot-heading">
                   <span>{t('workspace.slot', { number: slotIndex + 1 })}</span>
@@ -1245,7 +1583,7 @@ function Workspace() {
                   <p className="slot-blocked-message">{t('workspace.blocked')}</p>
                 ) : (
                   <>
-                    {stream && <StreamPlayer stream={stream} slotIndex={slotIndex} registry={playerRegistry} />}
+                    {stream && <StreamPlayer onPointerEnter={revealToolbar} stream={stream} slotIndex={slotIndex} registry={playerRegistry} />}
                     <form className="slot-form" hidden={!editMode} onSubmit={event => submitSlot(event, slotIndex)}>
                       <label htmlFor={urlId}>{t('workspace.youtubeUrl')}</label>
                       <input
@@ -1313,7 +1651,7 @@ function Workspace() {
 function App() {
   const { i18n, t } = useTranslation()
   const [consent, setConsent] = useState<ConsentState | 'unknown'>(() => readStoredConsent() ?? 'unknown')
-  const [storageNotice, setStorageNotice] = useState<StorageNotice | null>(null)
+  const [storageNotice, setStorageNotice] = useState<StorageNotice | null>(initialStorageNotice)
   const language = activeLanguage(i18n.resolvedLanguage ?? i18n.language)
 
   useEffect(() => {
@@ -1330,12 +1668,22 @@ function App() {
       <AppHeader showPolicy={consent === 'granted'} onStorageFailure={setStorageNotice} />
       {storageNotice && (
         <div className="storage-notice" role="status">
-          <span>{storageNotice === 'language' ? t('consent.storageLanguageFailure') : t('consent.storageConsentFailure')}</span>
+          <span>
+            {storageNotice === 'language'
+              ? t('consent.storageLanguageFailure')
+              : storageNotice === 'consent'
+                ? t('consent.storageConsentFailure')
+                : storageNotice === 'workspace-read'
+                  ? t('consent.storageWorkspaceReadFailure')
+                  : storageNotice === 'workspace-conflict'
+                    ? t('consent.storageWorkspaceConflict')
+                  : t('consent.storageWorkspaceWriteFailure')}
+          </span>
           <button type="button" onClick={() => setStorageNotice(null)}>{t('consent.dismissNotice')}</button>
         </div>
       )}
       {consent === 'granted' ? (
-        <Workspace />
+        <Workspace onStorageFailure={setStorageNotice} />
       ) : (
         <ConsentGate declined={consent === 'declined'} onConsent={handleConsent} />
       )}

@@ -12,6 +12,8 @@ declare global {
       playCalls: number
     }>
     __rejectNextFullscreen?: boolean
+    __releaseConfigurationLock?: () => void
+    __configurationLockEntered?: boolean
   }
 }
 
@@ -941,6 +943,337 @@ test('同意與語言儲存失敗時仍可在本次工作階段使用', async ({
     await page.getByRole('button', { name: 'Agree and continue' }).click()
     await expect(page.getByTestId('workspace')).toBeVisible()
     await expect(page.locator('.storage-notice')).toContainText('consent choice could not be saved')
+  } finally {
+    await server.close()
+  }
+})
+
+test('配置可新增、改名、複製、切換、刪除並在重開後還原', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await mockFullscreen(page)
+  await page.addInitScript(() => {
+    if (!sessionStorage.getItem('streamgrid-corruption-seeded')) {
+      localStorage.setItem('streamgrid.configurations', '{not-json')
+      sessionStorage.setItem('streamgrid-corruption-seeded', '1')
+    }
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await page.getByTestId('language-select').selectOption('zh-Hant')
+    await expect(page.locator('.storage-notice')).toContainText('資料損壞')
+    await acceptConsent(page)
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByLabel('名稱').fill('原件串流')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await page.getByLabel('主副版面').selectOption('one-plus-three')
+    await firstSlot.getByRole('button', { name: '設為第 1 格主格' }).click()
+
+    await page.getByTestId('configuration-name').fill('主配置')
+    await page.getByTestId('rename-configuration').click()
+    await expect(page.getByTestId('configuration-name')).toHaveValue('主配置')
+    await page.getByLabel('全域音量').fill('42')
+
+    await page.getByTestId('duplicate-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    await expect(page.getByTestId('configuration-name')).toHaveValue('主配置 副本')
+    await page.getByTestId('configuration-name').fill('副本配置')
+    await page.getByTestId('rename-configuration').click()
+    await page.getByTestId('grid-slot-1').getByLabel('名稱').fill('副本串流')
+    await page.getByTestId('grid-slot-1').getByRole('button', { name: '更新這格' }).click()
+
+    await page.getByTestId('configuration-select').selectOption('default')
+    await expect(page.getByTestId('configuration-name')).toHaveValue('主配置')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('原件串流')
+
+    await page.getByTestId('new-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-2')
+    await page.getByTestId('configuration-name').fill('待刪配置')
+    await page.getByTestId('rename-configuration').click()
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(3)
+    await page.getByTestId('delete-configuration').click()
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(2)
+    await page.getByTestId('configuration-select').selectOption('default')
+
+    await page.getByTestId('grid-slot-1').getByRole('button', { name: '啟用第 1 格聲音' }).click()
+    await expect(page.getByRole('status').filter({ hasText: '目前聲音：原件串流' })).toBeVisible()
+    await page.getByTestId('fullscreen-grid').click()
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe('grid-viewport')
+    await page.getByTestId('language-select').selectOption('en')
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+
+    await page.reload()
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default')
+    await expect(page.getByTestId('configuration-name')).toHaveValue('主配置')
+    await expect(page.getByTestId('stream-grid')).toHaveClass(/stream-grid-one-plus-three/)
+    await expect(page.getByTestId('grid-slot-1')).toHaveAttribute('data-primary', 'true')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('Name')).toHaveValue('原件串流')
+    await expect(page.getByLabel('Global volume')).toHaveValue('42')
+    await expect(page.getByRole('status').filter({ hasText: 'All audio muted' })).toBeVisible()
+    expect(await page.evaluate(() => document.fullscreenElement)).toBeNull()
+    expect(await page.evaluate(() => window.__streamGridFakePlayers?.every(player => player.muted))).toBe(true)
+  } finally {
+    await server.close()
+  }
+})
+
+test('單獨切換版面後重開仍還原版面', async ({ page }) => {
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await acceptConsent(page)
+    await page.getByLabel('主副版面').selectOption('one-plus-three')
+    await expect(page.getByTestId('stream-grid')).toHaveClass(/stream-grid-one-plus-three/)
+
+    await page.reload()
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    await expect(page.getByTestId('stream-grid')).toHaveClass(/stream-grid-one-plus-three/)
+  } finally {
+    await server.close()
+  }
+})
+
+test('配置切換無法退出全螢幕時保留狀態並顯示提示', async ({ page }) => {
+  await mockFullscreen(page)
+  await page.addInitScript(() => {
+    Object.defineProperty(document, 'exitFullscreen', {
+      configurable: true,
+      writable: true,
+      value: () => Promise.reject(new DOMException('exit denied', 'NotAllowedError')),
+    })
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await acceptConsent(page)
+    await page.getByTestId('fullscreen-grid').click()
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe('grid-viewport')
+
+    await page.getByTestId('new-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default')
+    await expect(page.getByTestId('fullscreen-notice')).toContainText('配置尚未切換')
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe('grid-viewport')
+  } finally {
+    await server.close()
+  }
+})
+
+test('舊分頁自動保存時不覆寫另一分頁的新配置', async ({ browser }) => {
+  const context = await browser.newContext()
+  const firstPage = await context.newPage()
+  const secondPage = await context.newPage()
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await firstPage.goto(url)
+    await acceptConsent(firstPage)
+    await secondPage.goto(url)
+    await expect(secondPage.getByTestId('workspace')).toBeVisible()
+
+    await firstPage.getByTestId('new-configuration').click()
+    await expect(firstPage.getByTestId('configuration-select')).toHaveValue('configuration-1')
+
+    await secondPage.getByTestId('configuration-name').fill('舊分頁改名')
+    await secondPage.getByTestId('rename-configuration').click()
+    await expect(secondPage.locator('.storage-notice')).toContainText('其他分頁更新')
+    await expect(secondPage.getByTestId('configuration-select')).toHaveValue('default')
+    await expect.poll(() => secondPage.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.configurations') ?? '{}') as { configurations?: { id: string }[] }
+      return stored.configurations?.map(configuration => configuration.id) ?? []
+    })).toEqual(['default', 'configuration-1'])
+  } finally {
+    await context.close()
+    await server.close()
+  }
+})
+
+test('同時自動保存時一方衝突且不靜默覆寫', async ({ browser }) => {
+  const context = await browser.newContext()
+  const firstPage = await context.newPage()
+  const secondPage = await context.newPage()
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await firstPage.goto(url)
+    await acceptConsent(firstPage)
+    await secondPage.goto(url)
+    await expect(secondPage.getByTestId('workspace')).toBeVisible()
+
+    await Promise.all([
+      firstPage.getByTestId('configuration-name').fill('第一分頁改名'),
+      secondPage.getByTestId('configuration-name').fill('第二分頁改名'),
+    ])
+    await Promise.all([
+      firstPage.getByTestId('rename-configuration').click(),
+      secondPage.getByTestId('rename-configuration').click(),
+    ])
+
+    await expect.poll(async () => (
+      await Promise.all([
+        firstPage.locator('.storage-notice').count(),
+        secondPage.locator('.storage-notice').count(),
+      ])
+    ).reduce((total, count) => total + count, 0)).toBe(1)
+    const stored = await firstPage.evaluate(() => JSON.parse(
+      localStorage.getItem('streamgrid.configurations') ?? '{}',
+    ) as { revision?: number; configurations?: { name: string }[] })
+    expect(stored.revision).toBe(1)
+    expect(['第一分頁改名', '第二分頁改名']).toContain(stored.configurations?.[0]?.name)
+  } finally {
+    await context.close()
+    await server.close()
+  }
+})
+
+test('同分頁等待保存時不遺失下一筆配置變更', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+    const locks = navigator.locks
+    const originalRequest = locks.request.bind(locks)
+    let release: (() => void) | undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let first = true
+    const state = window as Window
+    state.__releaseConfigurationLock = release
+    locks.request = ((name: string, callback: () => unknown) => originalRequest(name, async () => {
+      if (first) {
+        first = false
+        state.__configurationLockEntered = true
+        await gate
+      }
+      return callback()
+    })) as typeof locks.request
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    const firstSlot = page.getByTestId('grid-slot-1')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => Boolean(window.__configurationLockEntered))).toBe(true)
+
+    await page.getByLabel('主副版面').selectOption('one-plus-three')
+    await page.evaluate(() => window.__releaseConfigurationLock?.())
+    await expect(page.getByTestId('stream-grid')).toHaveClass(/stream-grid-one-plus-three/)
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      return JSON.parse(raw).configurations[0].layout.variant as string
+    })).toBe('one-plus-three')
+  } finally {
+    await server.close()
+  }
+})
+
+test('配置讀取失敗時不覆寫既有儲存', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.configurations', JSON.stringify({
+      version: 1,
+      revision: 7,
+      activeId: 'default',
+      configurations: [{
+        version: 1,
+        id: 'default',
+        name: '既有配置',
+        layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+        slots: [null, null, null, null],
+        streams: {},
+        primarySlot: null,
+        overflow: [],
+      }],
+    }))
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    const before = await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))
+    await page.evaluate(() => {
+      const originalGetItem = Storage.prototype.getItem
+      Object.defineProperty(window, '__streamGridRestoreGetItem', {
+        configurable: true,
+        value: originalGetItem,
+      })
+      Storage.prototype.getItem = function getItem(key: string) {
+        if (key === 'streamgrid.configurations') throw new Error('configuration read unavailable')
+        return originalGetItem.call(this, key)
+      }
+    })
+
+    await page.getByTestId('new-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    await expect(page.locator('.storage-notice')).toContainText('could not be saved')
+
+    const after = await page.evaluate(() => {
+      const restoreGetItem = (window as Window & { __streamGridRestoreGetItem?: Storage['getItem'] }).__streamGridRestoreGetItem
+      if (restoreGetItem) Storage.prototype.getItem = restoreGetItem
+      return localStorage.getItem('streamgrid.configurations')
+    })
+    expect(after).toBe(before)
+  } finally {
+    await server.close()
+  }
+})
+
+test('配置儲存失敗時仍可在記憶體新增配置並顯示提示', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    Storage.prototype.setItem = () => {
+      throw new Error('storage unavailable')
+    }
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('new-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    await expect(page.locator('.storage-notice')).toContainText('could not be saved')
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(2)
   } finally {
     await server.close()
   }
