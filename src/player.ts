@@ -126,6 +126,7 @@ export function loadYouTubeIframeApi(): Promise<YouTubeIframeApi> {
     return Promise.reject(apiLoadError('YouTube IFrame API requires a browser.'))
   }
 
+  if (window.location.hash) return Promise.reject(apiLoadError('Cannot embed with a URL fragment.'))
   if (window.YT?.Player) return Promise.resolve(window.YT)
   if (iframeApiPromise) return iframeApiPromise
 
@@ -253,6 +254,7 @@ export const createYouTubePlayer: CreatePlayer = (videoId, events) => {
       void loadYouTubeIframeApi()
         .then(api => {
           if (destroyed) return
+          if (window.location.hash) throw apiLoadError('Cannot embed with a URL fragment.')
           instance = new api.Player(container, {
             videoId,
             playerVars: {

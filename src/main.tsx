@@ -193,7 +193,28 @@ const localConfiguration = storedConfigurations.value
     ?? localConfigurations[0]
     ?? fallbackConfiguration
   : fallbackConfiguration
-const initialShareHash = typeof window === 'undefined' ? { kind: 'empty' as const } : parseShareHash(window.location.hash)
+// YouTube copies the parent URL into forigin. Keep the snapshot on this
+// history entry for reloads, off the URL before any player can mount.
+function consumeShareHash() {
+  const { hash, pathname, search } = window.location
+  const saved = window.history.state?.streamGridShare
+  const parsed = parseShareHash(hash || (typeof saved === 'string' ? saved : ''))
+  if (hash) {
+    try {
+      window.history.replaceState({ streamGridShare: hash }, '', pathname + search)
+    } catch {
+      // The player adapter refuses to load while a fragment remains.
+    }
+  }
+  return parsed
+}
+
+const initialShareHash = typeof window === 'undefined' ? { kind: 'empty' as const } : consumeShareHash()
+if (typeof window !== 'undefined') {
+  window.addEventListener('hashchange', () => {
+    if (window.location.hash) window.location.reload()
+  })
+}
 const storedShareWorkspace = initialShareHash.kind === 'valid'
   ? readStoredShareWorkspace(initialShareHash.hash)
   : { value: null as null, error: undefined }
@@ -1961,17 +1982,17 @@ function Workspace({
 
   const gridStyle: CSSProperties = variant === 'one-plus-three'
     ? {
-      gridTemplateColumns: 'minmax(400px, 2fr) minmax(200px, 1fr)',
+      gridTemplateColumns: 'minmax(400px, 2fr) minmax(var(--slot-min-width), 1fr)',
       gridTemplateRows: 'repeat(3, minmax(200px, 1fr))',
     }
     : variant === 'one-plus-five'
       ? {
-        gridTemplateColumns: 'repeat(3, minmax(200px, 1fr))',
+        gridTemplateColumns: 'repeat(3, minmax(var(--slot-min-width), 1fr))',
         gridTemplateRows: 'repeat(3, minmax(200px, 1fr))',
       }
       : mode === 'auto'
-        ? { gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }
-        : { gridTemplateColumns: `repeat(${config.layout.columns}, minmax(200px, 1fr))` }
+        ? { gridTemplateColumns: 'repeat(auto-fit, minmax(var(--slot-min-width), 1fr))' }
+        : { gridTemplateColumns: `repeat(${config.layout.columns}, minmax(var(--slot-min-width), 1fr))` }
 
   return (
     <main className="app-main" data-testid="workspace" onMouseMove={revealToolbar}>
