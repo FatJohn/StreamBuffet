@@ -343,6 +343,7 @@ export interface Playback {
   players: Map<StreamId, Player>
   playing: Set<StreamId>
   audioSource: StreamId | null
+  pendingAudio?: { target: StreamId; players: ReadonlyMap<StreamId, Player>; expires: number }
   volume: number
 }
 
@@ -368,53 +369,68 @@ export function setPlaybackVolume(playback: Playback, volume: number): Playback 
   return { ...playback, volume: nextVolume }
 }
 
+type MuteResult = 'ok' | 'pending' | 'failed'
+
 function mutePlayerAndObserve(
   streamId: StreamId,
   player: Player,
   observed: Map<StreamId, boolean>,
-): boolean {
+): MuteResult {
   const before = readMuted(player)
   if (before === true) {
     observed.set(streamId, true)
-    return true
+    return 'ok'
   }
 
   if (!tryPlayerOperation(() => player.setMuted(true))) {
     if (before === false) observed.set(streamId, false)
     else observed.delete(streamId)
-    return false
+    return 'failed'
   }
 
   const after = readMuted(player)
   if (after === null) observed.delete(streamId)
   else observed.set(streamId, after)
-  return after !== false
+  if (after === null) return 'failed'
+  return after ? 'ok' : 'pending'
 }
 
 function mutePlayersExcept(
   playback: Playback,
   exceptStreamId: StreamId | null,
   observed: Map<StreamId, boolean>,
-): boolean {
-  let allMuted = true
+): MuteResult {
+  let result: MuteResult = 'ok'
   for (const [streamId, player] of playback.players) {
     if (streamId === exceptStreamId) continue
-    if (!mutePlayerAndObserve(streamId, player, observed)) allMuted = false
+    const current = mutePlayerAndObserve(streamId, player, observed)
+    if (current === 'failed' || result === 'ok') result = current
   }
-  return allMuted
+  return result
 }
 
 export function setAudioSource(playback: Playback, streamId: StreamId | null): Playback {
+  if (playback.pendingAudio) playback = { ...playback, pendingAudio: undefined }
   const nextAudioSource = streamId && playback.players.has(streamId) ? streamId : null
   const observed = new Map<StreamId, boolean>()
   const othersMuted = mutePlayersExcept(playback, nextAudioSource, observed)
 
-  if (!othersMuted) {
+  if (othersMuted !== 'ok') {
     // A newly selected native source may already be audible. Mute it too when
     // the hand-off cannot be made safe, but keep the previous state uncommitted.
     if (nextAudioSource && nextAudioSource !== playback.audioSource) {
       const player = playback.players.get(nextAudioSource)
       if (player) mutePlayerAndObserve(nextAudioSource, player, observed)
+    }
+    // The iframe may still report the old state immediately after mute().
+    // Wait for confirmation in the existing 250 ms poll, never unmute on timeout.
+    if (othersMuted === 'pending' && nextAudioSource && playback.audioSource &&
+        nextAudioSource !== playback.audioSource &&
+        observed.get(playback.audioSource) === false) {
+      return {
+        ...playback,
+        pendingAudio: { target: nextAudioSource, players: playback.players, expires: Date.now() + 1000 },
+      }
     }
     return { ...playback }
   }
@@ -450,7 +466,7 @@ export function pausePlaybackExcept(playback: Playback, keepStreamId: StreamId |
     const player = playback.players.get(streamId)
     if (!player || !tryPlayerOperation(() => player.pause())) remaining.add(streamId)
   }
-  return { ...playback, playing: remaining }
+  return { ...playback, pendingAudio: undefined, playing: remaining }
 }
 
 export function pauseAllPlayback(playback: Playback): Playback {
@@ -463,6 +479,7 @@ export function resetPlayback(playback: Playback): Playback {
   }
   return {
     ...playback,
+    pendingAudio: undefined,
     players: new Map(),
     playing: new Set(),
     audioSource: null,
@@ -472,7 +489,8 @@ export function resetPlayback(playback: Playback): Playback {
 function readMuted(player: Player): boolean | null {
   if (!player.isMuted) return null
   try {
-    return player.isMuted()
+    const value = player.isMuted()
+    return typeof value === 'boolean' ? value : null
   } catch {
     return null
   }
@@ -493,6 +511,17 @@ export function reconcileNativeAudio(
     if (!isMuted) {
       unmuted.push(streamId)
       if (previousMuted.get(streamId) === true) newlyUnmuted.push(streamId)
+    }
+  }
+
+  const pending = playback.pendingAudio
+  if (pending) {
+    const valid = pending.players === playback.players && Date.now() < pending.expires
+    if (valid && muted.size === playback.players.size && unmuted.length === 0) {
+      return { playback: setAudioSource(playback, pending.target), muted }
+    }
+    if (!valid || unmuted.some(id => id !== playback.audioSource)) {
+      playback = { ...playback, pendingAudio: undefined }
     }
   }
 
@@ -518,7 +547,7 @@ export function reconcileNativeAudio(
 
   if (nextAudioSource) {
     const othersMuted = mutePlayersExcept(playback, nextAudioSource, muted)
-    if (!othersMuted) {
+    if (othersMuted !== 'ok') {
       // Do not publish a new source until every other player accepted mute.
       // The selected player was already natively unmuted, so best-effort mute
       // it as well to avoid leaving two audible players after a failed handoff.

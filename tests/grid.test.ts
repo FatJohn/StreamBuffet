@@ -278,7 +278,7 @@ test('播放器控制失敗時仍繼續其他格，並保留未暫停的格子',
   expect(paused.playing).toEqual(new Set(['stream-failure']))
 })
 
-test('靜音狀態不可讀時仍先嘗試靜音舊格再提交新音源', () => {
+test('舊格靜音狀態不可讀時不提交原生或網站選取的新音源', () => {
   const calls: string[] = []
   const first = controlledPlayer(false, calls, { throwOnReadMuted: true })
   const second = controlledPlayer(false, calls)
@@ -297,9 +297,14 @@ test('靜音狀態不可讀時仍先嘗試靜音舊格再提交新音源', () =>
     ['stream-second', true],
   ]))
 
-  expect(result.playback.audioSource).toBe('stream-second')
+  expect(result.playback.audioSource).toBe('stream-first')
   expect(first.player.setMuted).toHaveBeenCalledWith(true)
-  expect(second.muted).toBe(false)
+  expect(second.muted).toBe(true)
+
+  const selected = setAudioSource(playback, 'stream-second')
+  expect(selected.audioSource).toBe('stream-first')
+  expect(second.player.setMuted).not.toHaveBeenCalledWith(false)
+  expect(selected.pendingAudio).toBeUndefined()
 })
 
 test('所有播放器都無法讀取靜音狀態時仍保守地維持唯一音源或全靜音', () => {
@@ -346,6 +351,7 @@ test('舊音源無法靜音時不解除新音源', () => {
   const result = toggleAudioSource(playback, 'stream-second')
 
   expect(result.audioSource).toBe('stream-first')
+  expect(result.pendingAudio).toBeUndefined()
   expect(first.player.setMuted).toHaveBeenCalledWith(true)
   expect(second.player.setMuted).not.toHaveBeenCalledWith(false)
 })
@@ -547,3 +553,39 @@ test('移除串流只清除指定格位與對應的保存項目', () => {
   expect(result.config.primarySlot).toBeNull()
   expect(result.config.overflow).toEqual([{ streamId: second.id, originalSlot: 3 }])
 })
+
+test.each(['confirmed', 'paused', 'replaced', 'expired', 'cancelled', 'unreadable'])(
+  '舊格延遲回報靜音時的音源交接 %s',
+  scenario => {
+    const first = controlledPlayer(false, []).player
+    const second = controlledPlayer(true, []).player
+    first.setMuted.mockImplementation(() => {})
+    const initial = {
+      players: new Map([['a', first], ['b', second]]),
+      playing: new Set(['a', 'b']),
+      audioSource: 'a',
+      volume: 50,
+    }
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    try {
+      let next = setAudioSource(initial, 'b')
+      next = reconcileNativeAudio(next).playback
+      expect(second.setMuted).not.toHaveBeenCalledWith(false)
+      if (scenario === 'paused') next = pauseAllPlayback(next)
+      if (scenario === 'replaced') next = { ...next, players: new Map(next.players) }
+      if (scenario === 'expired') clock.mockReturnValue(5000)
+      if (scenario === 'cancelled') next = setAudioSource(next, null)
+      first.isMuted.mockReturnValue(true)
+      if (scenario === 'unreadable') first.isMuted.mockImplementation(() => { throw Error('no response') })
+      const result = reconcileNativeAudio(next)
+      if (scenario === 'confirmed') {
+        expect(result.playback.audioSource).toBe('b')
+        expect(second.setMuted).toHaveBeenCalledWith(false)
+      } else {
+        expect(second.setMuted).not.toHaveBeenCalledWith(false)
+      }
+    } finally {
+      clock.mockRestore()
+    }
+  },
+)

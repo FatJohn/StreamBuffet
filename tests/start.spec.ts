@@ -59,6 +59,7 @@ async function mockYouTubeIframeApi(page: Page) {
         this.options = options
         const iframe = document.createElement('iframe')
         iframe.title = 'YouTube player'
+        iframe.dataset.parentHash = location.hash
         iframe.dataset.testid = 'fake-youtube-frame'
         this.iframe = iframe
         element.replaceWith(iframe)
@@ -2751,6 +2752,14 @@ for (const count of [4, 6, 9]) {
           p.muted && p.playCalls === 0 && p.options.playerVars.autoplay === 0))).toBe(true)
       }
       await idle()
+      if (count === 9) {
+        const overflow = await frames.evaluateAll(nodes => nodes.map(node => {
+          const frame = node.getBoundingClientRect()
+          const slot = node.closest('.stream-slot')!.getBoundingClientRect()
+          return Math.max(0, frame.right - slot.right, frame.bottom - slot.bottom)
+        }))
+        expect(Math.max(...overflow)).toBe(0)
+      }
       await page.evaluate(() => window.__streamGridFakePlayers![0]!.options.events.onAutoplayBlocked())
       await expect(slot(1)).toContainText('瀏覽器阻止')
       await expect(page.getByText(/瀏覽器阻止/)).toHaveCount(1)
@@ -2779,8 +2788,11 @@ for (const count of [4, 6, 9]) {
         const data = JSON.parse(localStorage.getItem('streamgrid.configurations') ?? 'null')
         return data?.configurations[0].slots[1]
       })).toBe('stream-00000000001')
+      await expect(frames).toHaveCount(count)
+      await expect(frames.first()).toHaveAttribute('data-parent-hash', '')
       await page.reload()
       await idle()
+      await expect(frames.last()).toHaveAttribute('data-parent-hash', '')
       await expect(slot(2).getByLabel('名稱')).toHaveValue('頻道 1')
       const download = page.waitForEvent('download', { timeout: 10000 })
       await page.getByTestId('export-backup').click()
@@ -2798,8 +2810,11 @@ for (const count of [4, 6, 9]) {
       await page.goto('about:blank')
       await page.goto(link)
       await expect(page.getByTestId('configuration-select')).toHaveValue('__share__')
+      await expect(frames).toHaveCount(count)
+      await expect(frames.first()).toHaveAttribute('data-parent-hash', '')
       await page.reload()
       await idle()
+      await expect(frames.last()).toHaveAttribute('data-parent-hash', '')
       for (let i = 1; i <= count; i++) {
         await expect(slot(i).getByLabel('名稱')).toHaveValue(`頻道 ${i <= 2 ? 3 - i : i}`)
       }
@@ -2813,3 +2828,99 @@ for (const count of [4, 6, 9]) {
     }
   })
 }
+
+test('分享隱私：檢查 iframe 與瀏覽器送出的嵌入請求', async ({ page, browser }) => {
+  const live = process.env.STREAMGRID_REAL_YOUTUBE === '1'
+  const base = '/StreamGrid/'
+  const server = await preview({ configFile: false, base, preview: { host: '127.0.0.1', port: 0 } })
+  try {
+    const url = new URL(base, server.resolvedUrls!.local[0]!)
+    const requests: string[] = []
+    const ids = Object.values(shareSnapshotSource.streams).map(stream => stream.videoId)
+    const embeds = new Set<string>()
+    const responses = new Set<string>()
+    const inspect = (value: string) => {
+      const target = new URL(value)
+      const id = ids.find(item => target.pathname === '/embed/' + item)
+      if (!id) return
+      expect(target.searchParams.get('forigin')).toBe(url.href)
+      expect(ids.some(other => other !== id && decodeURIComponent(value).includes(other))).toBe(false)
+      embeds.add(id)
+    }
+    page.on('request', request => {
+      if (new URL(request.url()).origin === url.origin) return
+      requests.push([request.url(), JSON.stringify(request.headers()), request.postData() ?? ''].join(' '))
+      inspect(request.url())
+    })
+    page.on('response', response => {
+      const id = ids.find(item => new URL(response.url()).pathname === '/embed/' + item)
+      if (id && response.ok()) responses.add(id)
+    })
+    if (!live) {
+      await page.route('**/*', route => {
+        const target = new URL(route.request().url())
+        if (target.origin === url.origin) return route.continue()
+        if (target.pathname === '/iframe_api') {
+          return route.fulfill({ contentType: 'application/javascript', body: `
+            window.YT = { Player: class {
+              constructor(element, options) {
+                const frame = document.createElement('iframe')
+                frame.src = 'https://www.youtube.com/embed/' + options.videoId +
+                  '?forigin=' + encodeURIComponent(location.href)
+                element.replaceWith(frame)
+              }
+              destroy() {}
+            }}
+          ` })
+        }
+        return route.fulfill({ contentType: 'text/html', body: '<html></html>' })
+      })
+    }
+    await page.goto(new URL(shareHash, url).href)
+    await expect(page.getByTestId('consent-gate')).toBeVisible()
+    expect(requests).toHaveLength(0)
+    await acceptConsent(page)
+    await expect.poll(() => responses.size, { timeout: 15000 }).toBe(ids.length)
+    expect(embeds.size).toBe(ids.length)
+    const frames = page.locator('.player-host iframe')
+    await expect(frames).toHaveCount(ids.length)
+    for (const frame of await frames.all()) inspect((await frame.getAttribute('src'))!)
+    for (const request of requests) {
+      let decoded = request
+      for (let i = 0; i < 3; i++) {
+        expect(decoded.includes(shareHash.slice(1)) || decoded.includes('分享第一路') ||
+          decoded.includes('分享第二路') || ids.every(id => decoded.includes(id))).toBe(false)
+        decoded = decoded.replace(/(?:%[\da-f]{2})+/gi, part => {
+          try { return decodeURIComponent(part) } catch { return part }
+        })
+      }
+    }
+    console.log({ browser: browser.version(), live, requests: requests.length, embeds: embeds.size })
+  } finally {
+    await server.close()
+  }
+})
+
+test('分享隱私：無法移除片段時禁止載入 API', async ({ page }) => {
+  const server = await preview({ configFile: false, base: '/', preview: { host: '127.0.0.1', port: 0 } })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!)
+    const external: string[] = []
+    await page.route('**/*', route => {
+      if (new URL(route.request().url()).origin === url.origin) return route.continue()
+      external.push(route.request().url())
+      return route.abort()
+    })
+    await page.addInitScript(() => {
+      history.replaceState = () => { throw new DOMException('blocked', 'SecurityError') }
+    })
+    await page.goto(new URL(shareHash, url).href)
+    await acceptConsent(page)
+    await expect(page.getByText('播放器載入失敗')).toHaveCount(2)
+    expect(await page.evaluate(() => location.hash)).toBe(shareHash)
+    await expect(page.locator('.player-host iframe')).toHaveCount(0)
+    expect(external).toEqual([])
+  } finally {
+    await server.close()
+  }
+})

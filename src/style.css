@@ -537,6 +537,7 @@ select:focus-visible {
 }
 
 .stream-grid {
+  --slot-min-width: calc(200px + 1.7rem + 2px);
   display: grid;
   min-width: 200px;
   width: 100%;
@@ -667,6 +668,7 @@ select:focus-visible {
 
 .player-region {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   gap: 0.35rem;
 }
@@ -680,7 +682,7 @@ select:focus-visible {
 }
 
 .player-host > div,
-.player-host > iframe {
+.player-host > div > iframe {
   display: block;
   width: 100%;
   height: 100%;
@@ -729,7 +731,7 @@ select:focus-visible {
 }
 
 .stream-slot:fullscreen .player-host > div,
-.stream-slot:fullscreen .player-host > iframe {
+.stream-slot:fullscreen .player-host > div > iframe {
   min-height: 0;
 }
 
