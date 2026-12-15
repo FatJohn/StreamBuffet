@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import {
+  CONFIGURATION_LOCK_NAME,
   CONFIGURATIONS_KEY,
   PREFERENCES_KEY,
   readStoredConfigurations,
@@ -9,6 +10,8 @@ import {
   SHARE_WORKSPACE_KEY,
   writeStoredConfigurations,
   writeStoredPreferences,
+  writeStoredLanguageWithLock,
+  writeStoredWorkspace,
   writeStoredShareWorkspace,
   type StoredConfigurations,
 } from '../src/storage'
@@ -117,6 +120,130 @@ test('localStorage 讀寫失敗時回報 unavailable，呼叫端可維持記憶�
   expect(writeStoredConfigurations(configurationRecord())).toEqual({ ok: false, error: 'unavailable' })
   expect(writeStoredPreferences({ version: 1, volume: 100, performanceWarningShown: false }))
     .toEqual({ ok: false, error: 'unavailable' })
+})
+
+test('配置、偏好與語言的合併保存失敗時回復已寫入的配置且不誤報 partial', () => {
+  const { storage, values } = createMemoryStorage()
+  vi.stubGlobal('window', { localStorage: storage })
+  const previous = configurationRecord()
+  const previousPreferences = { version: 1 as const, volume: 35, performanceWarningShown: false }
+  storage.setItem('streamgrid.language', 'zh-Hant')
+  expect(writeStoredWorkspace({
+    configurations: previous,
+    preferences: previousPreferences,
+    language: 'zh-Hant',
+  })).toEqual({ ok: true })
+
+  const setItem = storage.setItem as unknown as {
+    mockImplementation(implementation: (key: string, value: string) => void): void
+  }
+  setItem.mockImplementation((key: string, value: string) => {
+    if (key === PREFERENCES_KEY) throw new Error('preferences unavailable')
+    values.set(key, value)
+  })
+  const next = { ...previous, revision: previous.revision + 1 }
+  expect(writeStoredWorkspace({
+    configurations: next,
+    preferences: { ...previousPreferences, volume: 88 },
+    language: 'en',
+  })).toEqual({ ok: false, error: 'unavailable' })
+  expect(values.get(CONFIGURATIONS_KEY)).toBe(JSON.stringify(previous))
+  expect(values.get(PREFERENCES_KEY)).toBe(JSON.stringify(previousPreferences))
+  expect(values.get('streamgrid.language')).toBe('zh-Hant')
+})
+
+test('合併保存 rollback 失敗時明確回報儲存狀態不確定', () => {
+  const { storage, values } = createMemoryStorage()
+  vi.stubGlobal('window', { localStorage: storage })
+  const previous = configurationRecord()
+  const next = { ...previous, revision: previous.revision + 1 }
+  const previousPreferences = { version: 1 as const, volume: 35, performanceWarningShown: false }
+  values.set(CONFIGURATIONS_KEY, JSON.stringify(previous))
+  values.set(PREFERENCES_KEY, JSON.stringify(previousPreferences))
+  values.set('streamgrid.language', 'zh-Hant')
+
+  const setItem = storage.setItem as unknown as {
+    mockImplementation(implementation: (key: string, value: string) => void): void
+  }
+  setItem.mockImplementation((key, value) => {
+    if (key === PREFERENCES_KEY) throw new Error('preferences unavailable')
+    if (key === CONFIGURATIONS_KEY && value === JSON.stringify(previous)) throw new Error('rollback unavailable')
+    values.set(key, value)
+  })
+
+  expect(writeStoredWorkspace({
+    configurations: next,
+    preferences: { ...previousPreferences, volume: 88 },
+    language: 'en',
+  })).toEqual({ ok: false, error: 'partial' })
+  expect(values.get(CONFIGURATIONS_KEY)).toBe(JSON.stringify(next))
+})
+
+test('合併保存讀取舊值失敗時不開始寫入或清除資料', () => {
+  const { storage, values } = createMemoryStorage()
+  vi.stubGlobal('window', { localStorage: storage })
+  const previous = configurationRecord()
+  const previousPreferences = { version: 1 as const, volume: 35, performanceWarningShown: false }
+  values.set(CONFIGURATIONS_KEY, JSON.stringify(previous))
+  values.set(PREFERENCES_KEY, JSON.stringify(previousPreferences))
+  values.set('streamgrid.language', 'zh-Hant')
+
+  const getItem = storage.getItem as unknown as {
+    mockImplementation(implementation: (key: string) => string | null): void
+  }
+  getItem.mockImplementation(key => {
+    if (key === PREFERENCES_KEY) throw new Error('preferences unavailable')
+    return values.get(key) ?? null
+  })
+  const setItem = storage.setItem as unknown as { mockClear(): void }
+  const removeItem = storage.removeItem as unknown as { mockClear(): void }
+  setItem.mockClear()
+  removeItem.mockClear()
+
+  expect(writeStoredWorkspace({
+    configurations: { ...previous, revision: previous.revision + 1 },
+    preferences: { ...previousPreferences, volume: 88 },
+    language: 'en',
+  })).toEqual({ ok: false, error: 'unavailable' })
+  expect(setItem).not.toHaveBeenCalled()
+  expect(removeItem).not.toHaveBeenCalled()
+  expect(values.get(CONFIGURATIONS_KEY)).toBe(JSON.stringify(previous))
+  expect(values.get(PREFERENCES_KEY)).toBe(JSON.stringify(previousPreferences))
+  expect(values.get('streamgrid.language')).toBe('zh-Hant')
+})
+
+test('語言偏好使用工作區 lock 且不改配置 revision，避免覆寫同期工作區變更', async () => {
+  const { storage, values } = createMemoryStorage()
+  const request = vi.fn(async (name: string, callback: () => boolean) => {
+    expect(name).toBe(CONFIGURATION_LOCK_NAME)
+    return callback()
+  })
+  vi.stubGlobal('window', { localStorage: storage })
+  vi.stubGlobal('navigator', { locks: { request } })
+  const previous = configurationRecord()
+  values.set(CONFIGURATIONS_KEY, JSON.stringify(previous))
+  values.set('streamgrid.language', 'zh-Hant')
+
+  await expect(writeStoredLanguageWithLock('en')).resolves.toBe(true)
+  expect(request).toHaveBeenCalledTimes(1)
+  expect(JSON.parse(values.get(CONFIGURATIONS_KEY) ?? '{}')).toMatchObject({ revision: 1, activeId: 'default' })
+  expect(values.get('streamgrid.language')).toBe('en')
+})
+
+test('過期語言寫入在取得工作區 lock 前被取消', async () => {
+  const { storage, values } = createMemoryStorage()
+  let current = true
+  const request = vi.fn(async (name: string, callback: () => boolean) => {
+    expect(name).toBe(CONFIGURATION_LOCK_NAME)
+    current = false
+    return callback()
+  })
+  vi.stubGlobal('window', { localStorage: storage })
+  vi.stubGlobal('navigator', { locks: { request } })
+
+  await expect(writeStoredLanguageWithLock('en', () => current)).resolves.toBe(true)
+  expect(request).toHaveBeenCalledTimes(1)
+  expect(values.get('streamgrid.language')).toBeUndefined()
 })
 
 test('分享暫存工作區以 sessionStorage round-trip，且只清除相同 hash', () => {
