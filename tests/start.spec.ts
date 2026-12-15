@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 import { preview } from 'vite'
 import { encodeShareHash } from '../src/share'
 import type { Configuration } from '../src/store'
@@ -14,8 +15,13 @@ declare global {
       playCalls: number
     }>
     __rejectNextFullscreen?: boolean
+    __fullscreenExitStarted?: boolean
+    __releaseFullscreenExit?: () => void
+    __restoreStorageSetItem?: () => void
     __releaseConfigurationLock?: () => void
     __configurationLockEntered?: boolean
+    __configurationLockCallbackCompleted?: boolean
+    __holdNextConfigurationLock?: boolean
   }
 }
 
@@ -1109,7 +1115,9 @@ test('同意與語言儲存失敗時仍可在本次工作階段使用', async ({
   }
 })
 
-test('配置可新增、改名、複製、切換、刪除並在重開後還原', async ({ page }) => {
+test('配置可新增、改名、複製、切換、刪除並在重開後還原', async ({ browser }) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
   await mockYouTubeIframeApi(page)
   await mockFullscreen(page)
   await page.addInitScript(() => {
@@ -1162,13 +1170,20 @@ test('配置可新增、改名、複製、切換、刪除並在重開後還原',
     await page.getByTestId('delete-configuration').click()
     await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(2)
     await page.getByTestId('configuration-select').selectOption('default')
+    await page.getByTestId('new-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-3')
+    await page.getByTestId('delete-configuration').click()
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(2)
+    await page.getByTestId('configuration-select').selectOption('default')
 
     await page.getByTestId('grid-slot-1').getByRole('button', { name: '啟用第 1 格聲音' }).click()
     await expect(page.getByRole('status').filter({ hasText: '目前聲音：原件串流' })).toBeVisible()
     await page.getByTestId('fullscreen-grid').click()
     await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe('grid-viewport')
+    await expect(page.getByTestId('language-select')).toBeEnabled()
     await page.getByTestId('language-select').selectOption('en')
     await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('streamgrid.language'))).toBe('en')
 
     await page.reload()
     await expect(page.getByTestId('workspace')).toBeVisible()
@@ -1182,6 +1197,7 @@ test('配置可新增、改名、複製、切換、刪除並在重開後還原',
     expect(await page.evaluate(() => document.fullscreenElement)).toBeNull()
     expect(await page.evaluate(() => window.__streamGridFakePlayers?.every(player => player.muted))).toBe(true)
   } finally {
+    await context.close()
     await server.close()
   }
 })
@@ -1198,6 +1214,12 @@ test('單獨切換版面後重開仍還原版面', async ({ page }) => {
     await acceptConsent(page)
     await page.getByLabel('主副版面').selectOption('one-plus-three')
     await expect(page.getByTestId('stream-grid')).toHaveClass(/stream-grid-one-plus-three/)
+    await expect.poll(() => page.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.configurations') ?? '{}') as {
+        configurations?: Array<{ layout?: { variant?: string } }>
+      }
+      return stored.configurations?.[0]?.layout?.variant ?? null
+    })).toBe('one-plus-three')
 
     await page.reload()
     await expect(page.getByTestId('workspace')).toBeVisible()
@@ -1359,6 +1381,439 @@ test('同分頁等待保存時不遺失下一筆配置變更', async ({ page }) 
   }
 })
 
+test('配置切換等待保存時保留同期配置編輯', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+    const locks = navigator.locks
+    const originalRequest = locks.request.bind(locks)
+    const state = window as Window
+    locks.request = ((name: string, callback: () => unknown) => originalRequest(name, async () => {
+      if (state.__holdNextConfigurationLock) {
+        state.__holdNextConfigurationLock = false
+        state.__configurationLockEntered = true
+        await new Promise<void>(resolve => { state.__releaseConfigurationLock = resolve })
+      }
+      return callback()
+    })) as typeof locks.request
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByLabel('名稱').fill('原始')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      return JSON.parse(raw).configurations[0].streams['stream-dQw4w9WgXcQ'].name as string
+    })).toBe('原始')
+
+    await page.getByTestId('new-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    await page.getByTestId('configuration-select').selectOption('default')
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default')
+
+    await page.evaluate(() => { window.__holdNextConfigurationLock = true })
+    await page.getByTestId('configuration-select').selectOption('configuration-1')
+    await expect.poll(() => page.evaluate(() => Boolean(window.__configurationLockEntered))).toBe(true)
+
+    await firstSlot.getByLabel('名稱').fill('同期編輯')
+    await firstSlot.getByRole('button', { name: '更新這格' }).click()
+    await page.evaluate(() => window.__releaseConfigurationLock?.())
+
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      const stored = JSON.parse(raw) as {
+        configurations?: Array<{ streams: Record<string, { name?: string }> }>
+      }
+      return stored.configurations?.[0]?.streams['stream-dQw4w9WgXcQ']?.name ?? null
+    })).toBe('同期編輯')
+
+    await page.getByTestId('configuration-select').selectOption('default')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('同期編輯')
+  } finally {
+    await server.close()
+  }
+})
+
+test('工作區載入後切換語言仍可保存下一筆配置變更', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    const firstSlot = page.getByTestId('grid-slot-1')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('streamgrid.configurations'))).not.toBeNull()
+
+    await page.getByTestId('language-select').selectOption('en')
+    await expect(page.getByTestId('language-select')).toHaveValue('en')
+    await page.getByTestId('configuration-name').fill('After language')
+    await page.getByTestId('rename-configuration').click()
+    await expect.poll(() => page.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.configurations') ?? '{}') as {
+        configurations?: Array<{ name: string }>
+      }
+      return stored.configurations?.[0]?.name ?? null
+    })).toBe('After language')
+  } finally {
+    await server.close()
+  }
+})
+
+test('同意延遲期間會重新讀取另一分頁的最新配置', async ({ browser }) => {
+  const context = await browser.newContext()
+  const consentPage = await context.newPage()
+  const writerPage = await context.newPage()
+  await mockYouTubeIframeApi(consentPage)
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await consentPage.goto(url)
+    await expect(consentPage.getByTestId('consent-gate')).toBeVisible()
+    await writerPage.goto(url)
+    await writerPage.evaluate(() => {
+      const emptyConfiguration = (id: string, name: string) => ({
+        version: 1 as const,
+        id,
+        name,
+        layout: { rows: 2, columns: 2, mode: 'fixed' as const, variant: 'grid' as const },
+        slots: [null, null, null, null],
+        streams: {},
+        primarySlot: null,
+        overflow: [],
+      })
+      localStorage.setItem('streamgrid.configurations', JSON.stringify({
+        version: 1,
+        revision: 2,
+        activeId: 'default',
+        configurations: [
+          emptyConfiguration('default', '預設配置'),
+          emptyConfiguration('other-tab', '另一分頁'),
+        ],
+      }))
+    })
+
+    await acceptConsent(consentPage)
+    await consentPage.getByTestId('backup-file-input').setInputFiles({
+      name: 'delayed-consent.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        version: 1,
+        activeId: 'default',
+        configurations: [{
+          version: 1,
+          id: 'default',
+          name: '匯入配置',
+          layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+          slots: ['stream-imported', null, null, null],
+          streams: { 'stream-imported': { id: 'stream-imported', videoId: 'aaaaaaaaaaa', name: '匯入串流' } },
+          primarySlot: null,
+          overflow: [],
+        }],
+        preferences: { language: 'zh-Hant', volume: 100, performanceWarningShown: false },
+      })),
+    })
+    await expect(consentPage.getByTestId('configuration-select')).toHaveValue('default-imported')
+    await expect.poll(() => consentPage.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.configurations') ?? '{}') as {
+        revision?: number
+        configurations?: Array<{ id: string }>
+      }
+      return { revision: stored.revision, ids: stored.configurations?.map(configuration => configuration.id) }
+    })).toEqual({ revision: 3, ids: ['default', 'other-tab', 'default-imported'] })
+  } finally {
+    await context.close()
+    await server.close()
+  }
+})
+
+test('舊分頁切換語言後匯入不覆寫另一分頁的新配置', async ({ browser }) => {
+  const context = await browser.newContext()
+  const firstPage = await context.newPage()
+  const secondPage = await context.newPage()
+  await context.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await firstPage.goto(url)
+    await expect(firstPage.getByTestId('workspace')).toBeVisible()
+    await firstPage.getByTestId('new-configuration').click()
+    await expect(firstPage.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    await expect.poll(() => firstPage.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.configurations') ?? '{}') as { revision?: number }
+      return stored.revision ?? null
+    })).toBe(1)
+
+    await secondPage.goto(url)
+    await expect(secondPage.getByTestId('workspace')).toBeVisible()
+    await secondPage.getByTestId('new-configuration').click()
+    await expect(secondPage.getByTestId('configuration-select')).toHaveValue('configuration-2')
+    await expect.poll(() => secondPage.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.configurations') ?? '{}') as {
+        revision?: number
+        configurations?: Array<{ id: string }>
+      }
+      return { revision: stored.revision ?? null, ids: stored.configurations?.map(configuration => configuration.id) ?? [] }
+    })).toEqual({ revision: 2, ids: ['default', 'configuration-1', 'configuration-2'] })
+
+    await firstPage.getByTestId('language-select').selectOption('en')
+    await expect(firstPage.getByTestId('language-select')).toHaveValue('en')
+    await expect.poll(() => firstPage.evaluate(() => localStorage.getItem('streamgrid.language'))).toBe('en')
+
+    await secondPage.getByTestId('language-select').selectOption('en')
+    await secondPage.getByTestId('language-select').selectOption('zh-Hant')
+    await expect.poll(() => secondPage.evaluate(() => localStorage.getItem('streamgrid.language'))).toBe('zh-Hant')
+
+    await firstPage.getByTestId('backup-file-input').setInputFiles({
+      name: 'stale-tab.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        version: 1,
+        activeId: 'default',
+        configurations: [{
+          version: 1,
+          id: 'default',
+          name: '舊分頁匯入',
+          layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+          slots: ['stream-imported', null, null, null],
+          streams: { 'stream-imported': { id: 'stream-imported', videoId: 'aaaaaaaaaaa', name: '匯入串流' } },
+          primarySlot: null,
+          overflow: [],
+        }],
+        preferences: { language: 'zh-Hant', volume: 100, performanceWarningShown: false },
+      })),
+    })
+    await expect(firstPage.locator('.storage-notice')).toContainText('Local configuration changed in another tab')
+    await expect.poll(() => firstPage.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.configurations') ?? '{}') as {
+        revision?: number
+        configurations?: Array<{ id: string }>
+      }
+      return { revision: stored.revision ?? null, ids: stored.configurations?.map(configuration => configuration.id) ?? [] }
+    })).toEqual({ revision: 2, ids: ['default', 'configuration-1', 'configuration-2'] })
+    await expect.poll(() => firstPage.evaluate(() => localStorage.getItem('streamgrid.language'))).toBe('zh-Hant')
+  } finally {
+    await context.close()
+    await server.close()
+  }
+})
+
+test('配置刪除等待保存時不讓同期編輯復活已刪配置', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+    const locks = navigator.locks
+    const originalRequest = locks.request.bind(locks)
+    const state = window as Window
+    locks.request = ((name: string, callback: () => unknown) => originalRequest(name, async () => {
+      if (state.__holdNextConfigurationLock) {
+        state.__holdNextConfigurationLock = false
+        state.__configurationLockEntered = true
+        await new Promise<void>(resolve => { state.__releaseConfigurationLock = resolve })
+      }
+      return callback()
+    })) as typeof locks.request
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+
+    await page.getByTestId('new-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    await page.getByTestId('configuration-name').fill('待刪配置')
+    await page.getByTestId('rename-configuration').click()
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      return JSON.parse(raw).configurations[1]?.name as string | undefined
+    })).toBe('待刪配置')
+
+    await page.evaluate(() => { window.__holdNextConfigurationLock = true })
+    await page.getByTestId('delete-configuration').click()
+    await expect.poll(() => page.evaluate(() => Boolean(window.__configurationLockEntered))).toBe(true)
+
+    await page.getByTestId('configuration-name').fill('同期刪除')
+    await page.getByTestId('rename-configuration').click()
+    await page.evaluate(() => window.__releaseConfigurationLock?.())
+
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(1)
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default')
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      const stored = JSON.parse(raw) as { activeId?: string; configurations?: Array<{ id: string }> }
+      return { activeId: stored.activeId, ids: stored.configurations?.map(configuration => configuration.id) }
+    })).toEqual({ activeId: 'default', ids: ['default'] })
+  } finally {
+    await server.close()
+  }
+})
+
+test('配置刪除僅記憶體生效後恢復儲存仍維持有效 activeId', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('new-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      return JSON.parse(raw).activeId as string
+    })).toBe('configuration-1')
+
+    await page.evaluate(() => {
+      const originalSetItem = Storage.prototype.setItem
+      const state = window as Window
+      let failNextConfigurationWrite = true
+      state.__restoreStorageSetItem = () => {
+        Storage.prototype.setItem = originalSetItem
+      }
+      Storage.prototype.setItem = function setItem(key: string, value: string) {
+        if (key === 'streamgrid.configurations' && failNextConfigurationWrite) {
+          failNextConfigurationWrite = false
+          throw new Error('configuration storage unavailable')
+        }
+        originalSetItem.call(this, key, value)
+      }
+    })
+    await page.getByTestId('delete-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default')
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(1)
+    await expect(page.locator('.storage-notice')).toContainText('無法儲存')
+
+    await page.evaluate(() => window.__restoreStorageSetItem?.())
+    await page.getByTestId('configuration-name').fill('刪除後保存')
+    await page.getByTestId('rename-configuration').click()
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      const stored = JSON.parse(raw) as { activeId?: string; configurations?: Array<{ id: string; name: string }> }
+      return {
+        activeId: stored.activeId,
+        configurations: stored.configurations?.map(configuration => ({ id: configuration.id, name: configuration.name })),
+      }
+    })).toEqual({
+      activeId: 'default',
+      configurations: [{ id: 'default', name: '刪除後保存' }],
+    })
+  } finally {
+    await server.close()
+  }
+})
+
+test('未持久化刪除後匯入相同 ID 會保留 tombstone 邊界', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('new-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+
+    await page.evaluate(() => {
+      const originalSetItem = Storage.prototype.setItem
+      const state = window as Window
+      state.__restoreStorageSetItem = () => { Storage.prototype.setItem = originalSetItem }
+      Storage.prototype.setItem = function setItem(key: string, value: string) {
+        if (key === 'streamgrid.configurations') throw new Error('configuration storage unavailable')
+        originalSetItem.call(this, key, value)
+      }
+    })
+    await page.getByTestId('delete-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default')
+    await page.evaluate(() => window.__restoreStorageSetItem?.())
+
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'same-id-after-delete.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        version: 1,
+        activeId: 'configuration-1',
+        configurations: [{
+          version: 1,
+          id: 'configuration-1',
+          name: '重新匯入',
+          layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+          slots: ['stream-first', null, null, null],
+          streams: { 'stream-first': { id: 'stream-first', videoId: 'aaaaaaaaaaa', name: '重新匯入串流' } },
+          primarySlot: null,
+          overflow: [],
+        }],
+        preferences: { language: 'zh-Hant', volume: 100, performanceWarningShown: false },
+      })),
+    })
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1-imported')
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(2)
+    await expect.poll(() => page.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.configurations') ?? '{}') as {
+        activeId?: string
+        configurations?: Array<{ id: string }>
+      }
+      return { activeId: stored.activeId, ids: stored.configurations?.map(configuration => configuration.id) }
+    })).toEqual({ activeId: 'configuration-1-imported', ids: ['default', 'configuration-1-imported'] })
+  } finally {
+    await server.close()
+  }
+})
+
 test('配置讀取失敗時不覆寫既有儲存', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('streamgrid.consent', 'granted')
@@ -1435,6 +1890,823 @@ test('配置儲存失敗時仍可在記憶體新增配置並顯示提示', async
     await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
     await expect(page.locator('.storage-notice')).toContainText('could not be saved')
     await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(2)
+  } finally {
+    await server.close()
+  }
+})
+
+test('JSON 備份可匯出、合併匯入並拒絕無效檔案', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await acceptConsent(page)
+    await page.getByLabel('欄').selectOption('3')
+
+    for (const [index, videoId] of [
+      'dQw4w9WgXcQ',
+      'aaaaaaaaaaa',
+      'bbbbbbbbbbb',
+      'ccccccccccc',
+      'ddddddddddd',
+      'eeeeeeeeeee',
+    ].entries()) {
+      const slot = page.getByTestId(`grid-slot-${index + 1}`)
+      await slot.getByLabel('YouTube 網址').fill(`https://youtu.be/${videoId}`)
+      await slot.getByLabel('名稱').fill(`串流 ${index + 1}`)
+      await slot.getByRole('button', { name: '加入這格' }).click()
+    }
+
+    await page.getByLabel('主副版面').selectOption('one-plus-five')
+    await page.getByTestId('grid-slot-2').getByRole('button', { name: '設為第 2 格主格' }).click()
+    await page.getByLabel('主副版面').selectOption('one-plus-three')
+    await page.getByLabel('全域音量').fill('42')
+    await expect(page.getByRole('region', { name: '待恢復串流' })).toContainText('串流 5')
+    await expect(page.getByRole('region', { name: '待恢復串流' })).toContainText('串流 6')
+
+    const downloadPromise = page.waitForEvent('download')
+    await page.getByTestId('export-backup').click()
+    const download = await downloadPromise
+    const downloadPath = await download.path()
+    if (!downloadPath) throw new Error('Backup download path was not available')
+    const backupText = await readFile(downloadPath, 'utf8')
+    const backup = JSON.parse(backupText) as {
+      version: number
+      activeId: string
+      configurations: Array<{
+        id: string
+        name: string
+        layout: { variant?: string }
+        overflow: Array<{ streamId: string; originalSlot: number }>
+        slots: Array<string | null>
+        primarySlot: number | null
+        streams: Record<string, { videoId: string }>
+      }>
+      preferences: { volume: number }
+      consent?: unknown
+    }
+    expect(backup.version).toBe(1)
+    expect(backup.activeId).toBe('default')
+    expect(backup.configurations).toHaveLength(1)
+    expect(backup.configurations[0]?.layout.variant).toBe('one-plus-three')
+    expect(backup.configurations[0]?.overflow.map(entry => entry.originalSlot)).toEqual([4, 5])
+    expect(backup.preferences.volume).toBe(42)
+    expect(backup.consent).toBeUndefined()
+
+    await page.getByTestId('backup-file-input').setInputFiles(downloadPath)
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(2)
+    await expect(page.getByTestId('configuration-name')).toHaveValue('預設配置')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('串流 1')
+    await expect(page.getByRole('region', { name: '待恢復串流' })).toContainText('串流 5')
+
+    const afterImport = await page.evaluate(() => ({
+      configurations: localStorage.getItem('streamgrid.configurations'),
+      preferences: localStorage.getItem('streamgrid.preferences'),
+      language: localStorage.getItem('streamgrid.language'),
+      consent: localStorage.getItem('streamgrid.consent'),
+    }))
+    const stored = JSON.parse(afterImport.configurations ?? '{}') as {
+      activeId?: string
+      configurations?: Array<{
+        id: string
+        name: string
+        layout: { variant?: string }
+        overflow: Array<{ originalSlot: number }>
+      }>
+    }
+    expect(stored.activeId).toBe('default-imported')
+    expect(stored.configurations?.map(configuration => configuration.name)).toEqual(['預設配置', '預設配置'])
+    expect(stored.configurations?.[1]?.layout.variant).toBe('one-plus-three')
+    expect(stored.configurations?.[1]?.overflow.map(entry => entry.originalSlot)).toEqual([4, 5])
+    expect(JSON.parse(afterImport.preferences ?? '{}').volume).toBe(42)
+    expect(afterImport.consent).toBe('granted')
+
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'unsupported.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({ ...backup, version: 2 })),
+    })
+    await expect(page.getByTestId('link-import-notice')).toContainText('版本不支援')
+    expect(await page.evaluate(() => ({
+      configurations: localStorage.getItem('streamgrid.configurations'),
+      preferences: localStorage.getItem('streamgrid.preferences'),
+      language: localStorage.getItem('streamgrid.language'),
+      consent: localStorage.getItem('streamgrid.consent'),
+    }))).toEqual(afterImport)
+
+    const invalid = structuredClone(backup)
+    const firstStream = Object.values(invalid.configurations[0]?.streams ?? {})[0]
+    if (!firstStream) throw new Error('Backup did not contain a stream')
+    firstStream.videoId = 'bad-video'
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'invalid.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify(invalid)),
+    })
+    await expect(page.getByTestId('link-import-notice')).toContainText('非法配置或影片資料')
+    expect(await page.evaluate(() => ({
+      configurations: localStorage.getItem('streamgrid.configurations'),
+      preferences: localStorage.getItem('streamgrid.preferences'),
+      language: localStorage.getItem('streamgrid.language'),
+      consent: localStorage.getItem('streamgrid.consent'),
+    }))).toEqual(afterImport)
+
+    const empty = structuredClone(backup)
+    const emptyConfiguration = empty.configurations[0]
+    if (!emptyConfiguration) throw new Error('Backup did not contain a configuration')
+    emptyConfiguration.slots = emptyConfiguration.slots.map(() => null)
+    emptyConfiguration.streams = {}
+    emptyConfiguration.primarySlot = null
+    emptyConfiguration.overflow = []
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'empty.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify(empty)),
+    })
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported-2')
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(3)
+    const afterEmptyImport = await page.evaluate(() => ({
+      configurations: localStorage.getItem('streamgrid.configurations'),
+      preferences: localStorage.getItem('streamgrid.preferences'),
+      language: localStorage.getItem('streamgrid.language'),
+      consent: localStorage.getItem('streamgrid.consent'),
+    }))
+    const storedAfterEmptyImport = JSON.parse(afterEmptyImport.configurations ?? '{}') as {
+      configurations?: Array<{ id: string; streams: Record<string, unknown> }>
+    }
+    expect(storedAfterEmptyImport.configurations).toHaveLength(3)
+    expect(storedAfterEmptyImport.configurations?.[2]?.streams).toEqual({})
+    expect(afterEmptyImport.preferences).toBe(afterImport.preferences)
+    expect(afterEmptyImport.language).toBe(afterImport.language)
+    expect(afterEmptyImport.consent).toBe(afterImport.consent)
+  } finally {
+    await server.close()
+  }
+})
+
+test('JSON 匯入等待保存時不覆寫同期配置編輯', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+    const locks = navigator.locks
+    const originalRequest = locks.request.bind(locks)
+    const state = window as Window
+    locks.request = ((name: string, callback: () => unknown) => originalRequest(name, async () => {
+      if (state.__holdNextConfigurationLock) {
+        state.__holdNextConfigurationLock = false
+        state.__configurationLockEntered = true
+        await new Promise<void>(resolve => { state.__releaseConfigurationLock = resolve })
+      }
+      try {
+        return await callback()
+      } finally {
+        state.__configurationLockCallbackCompleted = true
+      }
+    })) as typeof locks.request
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByLabel('名稱').fill('原始')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      return JSON.parse(raw).configurations[0].streams['stream-dQw4w9WgXcQ'].name as string
+    })).toBe('原始')
+
+    await page.getByLabel('全域音量').fill('42')
+    const downloadPromise = page.waitForEvent('download')
+    await page.getByTestId('export-backup').click()
+    const download = await downloadPromise
+    const downloadPath = await download.path()
+    if (!downloadPath) throw new Error('Backup download path was not available')
+
+    await page.evaluate(() => { window.__holdNextConfigurationLock = true })
+    await page.getByTestId('backup-file-input').setInputFiles(downloadPath)
+    await expect.poll(() => page.evaluate(() => Boolean(window.__configurationLockEntered))).toBe(true)
+    await expect(page.getByTestId('language-select')).toBeDisabled()
+
+    await firstSlot.getByLabel('名稱').fill('同期編輯')
+    await firstSlot.getByRole('button', { name: '更新這格' }).click()
+    await page.getByLabel('全域音量').fill('55')
+    await page.evaluate(() => window.__releaseConfigurationLock?.())
+
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
+    await expect(page.getByTestId('language-select')).toBeEnabled()
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      const stored = JSON.parse(raw) as {
+        activeId?: string
+        configurations?: Array<{ streams: Record<string, { name?: string }> }>
+      }
+      return {
+        count: stored.configurations?.length ?? null,
+        name: stored.configurations?.[0]?.streams['stream-dQw4w9WgXcQ']?.name ?? null,
+        activeId: stored.activeId ?? null,
+      }
+    })).toEqual({ count: 2, name: '同期編輯', activeId: 'default-imported' })
+    await expect.poll(() => page.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.preferences') ?? '{}') as { volume?: number }
+      return stored.volume ?? null
+    })).toBe(55)
+    const stored = await page.evaluate(() => JSON.parse(
+      localStorage.getItem('streamgrid.configurations') ?? '{}',
+    ) as { configurations?: Array<{ streams: Record<string, { name?: string }> }> })
+    expect(stored.configurations?.[0]?.streams['stream-dQw4w9WgXcQ']?.name).toBe('同期編輯')
+    await page.reload()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
+  } finally {
+    await server.close()
+  }
+})
+
+test('JSON 匯入等待退出全螢幕時保留同期配置編輯', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+    let fullscreenElement: Element | null = null
+    const state = window as Window
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      get: () => fullscreenElement,
+    })
+    Object.defineProperty(HTMLElement.prototype, 'requestFullscreen', {
+      configurable: true,
+      writable: true,
+      value(this: HTMLElement) {
+        fullscreenElement = this
+        document.dispatchEvent(new Event('fullscreenchange'))
+        return Promise.resolve()
+      },
+    })
+    Object.defineProperty(document, 'exitFullscreen', {
+      configurable: true,
+      writable: true,
+      value() {
+        state.__fullscreenExitStarted = true
+        return new Promise<void>(resolve => {
+          state.__releaseFullscreenExit = () => {
+            fullscreenElement = null
+            document.dispatchEvent(new Event('fullscreenchange'))
+            resolve()
+          }
+        })
+      },
+    })
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByLabel('名稱').fill('原始')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      return JSON.parse(raw).configurations[0].streams['stream-dQw4w9WgXcQ'].name as string
+    })).toBe('原始')
+
+    await page.getByTestId('fullscreen-grid').click()
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe('grid-viewport')
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'fullscreen.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        version: 1,
+        activeId: 'default',
+        configurations: [{
+          version: 1,
+          id: 'default',
+          name: '備份配置',
+          layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+          slots: ['stream-first', null, null, null],
+          streams: { 'stream-first': { id: 'stream-first', videoId: 'aaaaaaaaaaa', name: '備份串流' } },
+          primarySlot: null,
+          overflow: [],
+        }],
+        preferences: { language: 'zh-Hant', volume: 100, performanceWarningShown: false },
+      })),
+    })
+    await expect.poll(() => page.evaluate(() => Boolean(window.__fullscreenExitStarted))).toBe(true)
+
+    await firstSlot.getByLabel('名稱').fill('同期編輯')
+    await firstSlot.getByRole('button', { name: '更新這格' }).click()
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      return JSON.parse(raw).configurations[0].streams['stream-dQw4w9WgXcQ'].name as string
+    })).toBe('同期編輯')
+    await page.evaluate(() => window.__releaseFullscreenExit?.())
+
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      const stored = JSON.parse(raw) as {
+        configurations?: Array<{ streams: Record<string, { name?: string }> }>
+      }
+      return {
+        count: stored.configurations?.length ?? null,
+        name: stored.configurations?.[0]?.streams['stream-dQw4w9WgXcQ']?.name ?? null,
+      }
+    })).toEqual({ count: 2, name: '同期編輯' })
+  } finally {
+    await server.close()
+  }
+})
+
+test('JSON 匯入儲存失敗時明確顯示僅記憶體匯入', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByLabel('名稱').fill('原始')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      return JSON.parse(raw).configurations[0].streams['stream-dQw4w9WgXcQ'].name as string
+    })).toBe('原始')
+    const beforeFailure = await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))
+
+    await page.evaluate(() => {
+      const originalSetItem = Storage.prototype.setItem
+      const state = window as Window
+      state.__restoreStorageSetItem = () => { Storage.prototype.setItem = originalSetItem }
+      Storage.prototype.setItem = function setItem(key: string, value: string) {
+        if (key === 'streamgrid.configurations') throw new Error('storage unavailable')
+        originalSetItem.call(this, key, value)
+      }
+    })
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'valid.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        version: 1,
+        activeId: 'default',
+        configurations: [{
+          version: 1,
+          id: 'default',
+          name: '預設配置',
+          layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+          slots: ['stream-first', null, null, null],
+          streams: { 'stream-first': { id: 'stream-first', videoId: 'dQw4w9WgXcQ', name: '第一路' } },
+          primarySlot: null,
+          overflow: [],
+        }],
+        preferences: { language: 'zh-Hant', volume: 100, performanceWarningShown: false },
+      })),
+    })
+    await expect(page.getByTestId('link-import-notice')).toContainText('無法儲存')
+    await expect(page.locator('.storage-notice')).toContainText('無法儲存')
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(2)
+    expect(await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))).toBe(beforeFailure)
+
+    await page.evaluate(() => window.__restoreStorageSetItem?.())
+    await page.getByTestId('configuration-name').fill('復原後保存')
+    await page.getByTestId('rename-configuration').click()
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      const stored = JSON.parse(raw) as { configurations?: Array<{ name: string }> }
+      return stored.configurations?.map(configuration => configuration.name) ?? null
+    })).toEqual(['預設配置', '復原後保存'])
+  } finally {
+    await server.close()
+  }
+})
+
+test('JSON 匯入僅記憶體生效後，後續保存會補回偏好', async ({ browser }) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  await mockYouTubeIframeApi(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: 'localhost', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+
+    await page.evaluate(() => {
+      const originalSetItem = Storage.prototype.setItem
+      const state = window as Window
+      state.__restoreStorageSetItem = () => { Storage.prototype.setItem = originalSetItem }
+      Storage.prototype.setItem = function setItem(key: string, value: string) {
+        if (key === 'streamgrid.configurations') throw new Error('storage unavailable')
+        originalSetItem.call(this, key, value)
+      }
+    })
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'preferences-recovery.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        version: 1,
+        activeId: 'default',
+        configurations: [{
+          version: 1,
+          id: 'default',
+          name: '匯入配置',
+          layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+          slots: ['stream-first', null, null, null],
+          streams: { 'stream-first': { id: 'stream-first', videoId: 'aaaaaaaaaaa', name: '匯入串流' } },
+          primarySlot: null,
+          overflow: [],
+        }],
+        preferences: { language: 'en', volume: 42, performanceWarningShown: true },
+      })),
+    })
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
+    await expect(page.getByTestId('language-select')).toHaveValue('en')
+
+    await page.evaluate(() => window.__restoreStorageSetItem?.())
+    await page.getByTestId('configuration-name').fill('Recovered')
+    await page.getByTestId('rename-configuration').click()
+    await expect.poll(() => page.evaluate(() => ({
+      language: localStorage.getItem('streamgrid.language'),
+      preferences: JSON.parse(localStorage.getItem('streamgrid.preferences') ?? '{}') as { volume?: number; performanceWarningShown?: boolean },
+    }))).toEqual({
+      language: 'en',
+      preferences: { version: 1, volume: 42, performanceWarningShown: true },
+    })
+  } finally {
+    await context.close()
+    await server.close()
+  }
+})
+
+test('JSON 匯入記憶體生效後不覆寫後來的語言偏好', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'en')
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.evaluate(() => {
+      const originalSetItem = Storage.prototype.setItem
+      const state = window as Window
+      state.__restoreStorageSetItem = () => { Storage.prototype.setItem = originalSetItem }
+      Storage.prototype.setItem = function setItem(key: string, value: string) {
+        if (key === 'streamgrid.configurations') throw new Error('storage unavailable')
+        originalSetItem.call(this, key, value)
+      }
+    })
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'language-recovery.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        version: 1,
+        activeId: 'default',
+        configurations: [{
+          version: 1,
+          id: 'default',
+          name: '匯入配置',
+          layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+          slots: ['stream-imported', null, null, null],
+          streams: { 'stream-imported': { id: 'stream-imported', videoId: 'aaaaaaaaaaa', name: '匯入串流' } },
+          primarySlot: null,
+          overflow: [],
+        }],
+        preferences: { language: 'en', volume: 42, performanceWarningShown: false },
+      })),
+    })
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
+    await page.evaluate(() => {
+      window.__restoreStorageSetItem?.()
+      localStorage.setItem('streamgrid.language', 'zh-Hant')
+    })
+    await page.getByRole('slider', { name: 'Global volume' }).fill('55')
+    await expect.poll(() => page.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.preferences') ?? '{}') as { volume?: number }
+      return stored.volume ?? null
+    })).toBe(55)
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('streamgrid.language'))).toBe('zh-Hant')
+    await page.getByTestId('configuration-name').fill('Language race')
+    await page.getByTestId('rename-configuration').click()
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('streamgrid.language'))).toBe('zh-Hant')
+  } finally {
+    await server.close()
+  }
+})
+
+test('JSON 匯入儲存失敗後仍保留等待中的同期配置編輯', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+    const locks = navigator.locks
+    const originalRequest = locks.request.bind(locks)
+    const state = window as Window
+    locks.request = ((name: string, callback: () => unknown) => originalRequest(name, async () => {
+      if (state.__holdNextConfigurationLock) {
+        state.__holdNextConfigurationLock = false
+        state.__configurationLockEntered = true
+        await new Promise<void>(resolve => { state.__releaseConfigurationLock = resolve })
+      }
+      return callback()
+    })) as typeof locks.request
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+
+    const firstSlot = page.getByTestId('grid-slot-1')
+    await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
+    await firstSlot.getByLabel('名稱').fill('原始')
+    await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      return JSON.parse(raw).configurations[0].streams['stream-dQw4w9WgXcQ'].name as string
+    })).toBe('原始')
+
+    await page.evaluate(() => {
+      const originalSetItem = Storage.prototype.setItem
+      let failNextConfigurationWrite = true
+      Storage.prototype.setItem = function setItem(key: string, value: string) {
+        if (key === 'streamgrid.configurations' && failNextConfigurationWrite) {
+          failNextConfigurationWrite = false
+          throw new Error('configuration storage unavailable')
+        }
+        originalSetItem.call(this, key, value)
+      }
+    })
+    await page.evaluate(() => { window.__holdNextConfigurationLock = true })
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'memory-only-race.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        version: 1,
+        activeId: 'default',
+        configurations: [{
+          version: 1,
+          id: 'default',
+          name: '匯入配置',
+          layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+          slots: ['stream-imported', null, null, null],
+          streams: { 'stream-imported': { id: 'stream-imported', videoId: 'aaaaaaaaaaa', name: '匯入串流' } },
+          primarySlot: null,
+          overflow: [],
+        }],
+        preferences: { language: 'zh-Hant', volume: 100, performanceWarningShown: false },
+      })),
+    })
+    await expect.poll(() => page.evaluate(() => Boolean(window.__configurationLockEntered))).toBe(true)
+
+    await firstSlot.getByLabel('名稱').fill('同期失敗後編輯')
+    await firstSlot.getByRole('button', { name: '更新這格' }).click()
+    await page.evaluate(() => window.__releaseConfigurationLock?.())
+
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
+    await expect(page.getByTestId('link-import-notice')).toContainText('無法儲存')
+    await expect.poll(() => page.evaluate(() => {
+      const raw = localStorage.getItem('streamgrid.configurations')
+      if (!raw) return null
+      const stored = JSON.parse(raw) as {
+        activeId?: string
+        configurations?: Array<{ id: string; name: string; streams: Record<string, { name?: string }> }>
+      }
+      return {
+        activeId: stored.activeId ?? null,
+        ids: stored.configurations?.map(configuration => configuration.id) ?? [],
+        firstName: stored.configurations?.[0]?.streams['stream-dQw4w9WgXcQ']?.name ?? null,
+      }
+    })).toEqual({
+      activeId: 'default-imported',
+      ids: ['default', 'default-imported'],
+      firstName: '同期失敗後編輯',
+    })
+  } finally {
+    await server.close()
+  }
+})
+
+test('JSON 匯入等待 Web Lock 時不覆寫後來的偏好', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+    const locks = navigator.locks
+    const originalRequest = locks.request.bind(locks)
+    const state = window as Window
+    locks.request = ((name: string, callback: () => unknown) => originalRequest(name, async () => {
+      if (state.__holdNextConfigurationLock) {
+        state.__holdNextConfigurationLock = false
+        state.__configurationLockEntered = true
+        await new Promise<void>(resolve => { state.__releaseConfigurationLock = resolve })
+      }
+      return callback()
+    })) as typeof locks.request
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByLabel('全域音量').fill('25')
+    await expect.poll(() => page.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.preferences') ?? '{}') as { volume?: number }
+      return stored.volume ?? null
+    })).toBe(25)
+
+    await page.evaluate(() => { window.__holdNextConfigurationLock = true })
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'preferences-race.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        version: 1,
+        activeId: 'default',
+        configurations: [{
+          version: 1,
+          id: 'default',
+          name: '匯入配置',
+          layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+          slots: ['stream-imported', null, null, null],
+          streams: { 'stream-imported': { id: 'stream-imported', videoId: 'aaaaaaaaaaa', name: '匯入串流' } },
+          primarySlot: null,
+          overflow: [],
+        }],
+        preferences: { language: 'zh-Hant', volume: 42, performanceWarningShown: false },
+      })),
+    })
+    await expect.poll(() => page.evaluate(() => Boolean(window.__configurationLockEntered))).toBe(true)
+    await page.evaluate(() => {
+      const preferences = JSON.parse(localStorage.getItem('streamgrid.preferences') ?? '{}') as Record<string, unknown>
+      localStorage.setItem('streamgrid.preferences', JSON.stringify({ ...preferences, volume: 77 }))
+    })
+    await page.evaluate(() => window.__releaseConfigurationLock?.())
+
+    await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
+    await expect.poll(() => page.evaluate(() => {
+      const stored = JSON.parse(localStorage.getItem('streamgrid.preferences') ?? '{}') as { volume?: number }
+      return stored.volume ?? null
+    })).toBe(77)
+  } finally {
+    await server.close()
+  }
+})
+
+test('一般配置 partial rollback 時顯示儲存狀態不確定', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('new-configuration').click()
+    await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
+    const previous = await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))
+    if (!previous) throw new Error('Expected a stored configuration before partial rollback test')
+
+    await page.evaluate(previousValue => {
+      const originalSetItem = Storage.prototype.setItem
+      let firstWrite = true
+      Storage.prototype.setItem = function setItem(key: string, value: string) {
+        if (key === 'streamgrid.configurations' && firstWrite) {
+          firstWrite = false
+          originalSetItem.call(this, key, value)
+          throw new Error('write failed after mutation')
+        }
+        if (key === 'streamgrid.configurations' && value === previousValue) {
+          throw new Error('rollback failed')
+        }
+        originalSetItem.call(this, key, value)
+      }
+    }, previous)
+
+    await page.getByTestId('configuration-name').fill('不確定配置')
+    await page.getByTestId('rename-configuration').click()
+    await expect(page.locator('.storage-notice')).toContainText('儲存狀態不確定')
+  } finally {
+    await server.close()
+  }
+})
+
+test('JSON 匯入等待 Web Lock 逾時後不在背景晚寫入', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('streamgrid.consent', 'granted')
+    localStorage.setItem('streamgrid.language', 'zh-Hant')
+    const locks = navigator.locks
+    const originalRequest = locks.request.bind(locks)
+    const state = window as Window
+    locks.request = ((name: string, callback: () => unknown) => originalRequest(name, async () => {
+      if (state.__holdNextConfigurationLock) {
+        state.__holdNextConfigurationLock = false
+        state.__configurationLockEntered = true
+        await new Promise<void>(resolve => { state.__releaseConfigurationLock = resolve })
+      }
+      try {
+        return await callback()
+      } finally {
+        state.__configurationLockCallbackCompleted = true
+      }
+    })) as typeof locks.request
+  })
+  const server = await preview({
+    configFile: false,
+    base: '/',
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  try {
+    const url = new URL('/', server.resolvedUrls!.local[0]!).href
+    await page.goto(url)
+    await expect(page.getByTestId('workspace')).toBeVisible()
+
+    await page.evaluate(() => { window.__holdNextConfigurationLock = true })
+    await page.getByTestId('backup-file-input').setInputFiles({
+      name: 'lock-timeout.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({
+        version: 1,
+        activeId: 'default',
+        configurations: [{
+          version: 1,
+          id: 'default',
+          name: '預設配置',
+          layout: { rows: 2, columns: 2, mode: 'fixed', variant: 'grid' },
+          slots: ['stream-first', null, null, null],
+          streams: { 'stream-first': { id: 'stream-first', videoId: 'dQw4w9WgXcQ', name: '第一路' } },
+          primarySlot: null,
+          overflow: [],
+        }],
+        preferences: { language: 'zh-Hant', volume: 100, performanceWarningShown: false },
+      })),
+    })
+    await expect.poll(() => page.evaluate(() => Boolean(window.__configurationLockEntered))).toBe(true)
+    await expect(page.getByTestId('link-import-notice')).toContainText('無法儲存', { timeout: 8000 })
+    await expect(page.getByTestId('configuration-select').locator('option')).toHaveCount(2)
+
+    await page.evaluate(() => window.__releaseConfigurationLock?.())
+    await expect.poll(() => page.evaluate(() => Boolean(window.__configurationLockCallbackCompleted))).toBe(true)
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('streamgrid.configurations'))).toBeNull()
   } finally {
     await server.close()
   }

@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client'
 import { closestCenter, DndContext, pointerWithin, useDraggable, useDroppable, type CollisionDetection, type DragEndEvent } from '@dnd-kit/core'
 import {
   Crown,
+  Download,
   GripVertical,
   LayoutGrid,
   Maximize,
@@ -11,6 +12,7 @@ import {
   Plus,
   Settings2,
   Share2,
+  Upload,
   Volume2,
   VolumeX,
 } from 'lucide-react'
@@ -20,6 +22,7 @@ import {
   useState,
   type CSSProperties,
   type ClipboardEvent,
+  type ChangeEvent,
   type DragEvent,
   type FormEvent,
   type ReactNode,
@@ -50,6 +53,12 @@ import {
   swapSlots,
   updateStreamAtSlot,
 } from './store'
+import {
+  createBackupFile,
+  mergeBackup,
+  parseBackupText,
+  type BackupFile,
+} from './backup'
 import { canonicalYouTubeUrl, parseYouTubeUrl } from './youtube'
 import { createGridStore } from './store'
 import {
@@ -61,19 +70,21 @@ import {
   type PlayerError,
 } from './player'
 import {
+  CONFIGURATION_LOCK_NAME,
   clearStoredShareWorkspace,
   readStoredConsent,
   readStoredConfigurations,
+  readStoredLanguage,
   readStoredPreferences,
   readStoredShareWorkspace,
   writeStoredConsent,
-  writeStoredConfigurations,
-  writeStoredLanguage,
-  writeStoredPreferences,
+  writeStoredLanguageWithLock,
+  writeStoredWorkspace,
   writeStoredShareWorkspace,
   type ConsentState,
   type Language,
   type StoredConfigurations,
+  type StoredPreferences,
   type StoredShareWorkspace,
 } from './storage'
 import {
@@ -87,15 +98,37 @@ import './i18n'
 import './style.css'
 
 type Draft = { url: string; name: string }
-type StorageNotice = 'language' | 'consent' | 'workspace-read' | 'workspace-write' | 'workspace-conflict' | 'share-read' | 'share-write'
+type StorageNotice = 'language' | 'consent' | 'workspace-read' | 'workspace-write' | 'workspace-uncertain' | 'workspace-conflict' | 'share-read' | 'share-write'
 type FullscreenTarget = 'grid' | { kind: 'stream'; streamId: string } | null
 type FullscreenNotice = 'resume' | 'exit-failure' | null
-type ConfigurationPersistenceResult = 'saved' | 'memory-only' | 'conflict'
+type ConfigurationPersistenceResult = 'saved' | 'memory-only' | 'storage-uncertain' | 'conflict'
+type ConfigurationPersistenceOptions = {
+  preferences?: StoredPreferences
+  preferencesBaseline?: StoredPreferences | null
+  language?: Language
+  languageBaseline?: Language | null
+  preferencesGeneration?: number
+  preserveCurrentConfigurations?: boolean
+}
+type PendingWorkspacePreferences = {
+  preferences: StoredPreferences
+  language: Language
+  preserveLanguage: boolean
+  generation: number
+  baselinePreferences: StoredPreferences | null
+  baselineLanguage: Language | null
+}
 type ConfigurationLockManager = {
   request<T>(name: string, callback: () => T | PromiseLike<T>): Promise<T>
 }
 
+const CONFIGURATION_PERSISTENCE_TIMEOUT_MS = 5000
 const DEFAULT_CONFIGURATION_NAME = '預設配置'
+let latestLanguageRequest: Language | null = null
+let languagePersistencePending = false
+let languagePersistenceBaseline: Language | null = null
+let languagePersistenceBaselineSet = false
+let languagePersistenceQueue = Promise.resolve()
 
 function createDefaultConfiguration(): Configuration {
   return {
@@ -132,9 +165,15 @@ function cloneConfiguration(config: Configuration, id: string, name: string): Co
   }
 }
 
-function nextConfigurationId(configurations: Configuration[]): string {
+function nextConfigurationId(
+  configurations: Configuration[],
+  reservedIds: ReadonlySet<string> = new Set(),
+): string {
   let index = 1
-  while (configurations.some(configuration => configuration.id === `configuration-${index}`)) index += 1
+  while (
+    configurations.some(configuration => configuration.id === `configuration-${index}`)
+    || reservedIds.has(`configuration-${index}`)
+  ) index += 1
   return `configuration-${index}`
 }
 
@@ -154,7 +193,6 @@ const localConfiguration = storedConfigurations.value
     ?? localConfigurations[0]
     ?? fallbackConfiguration
   : fallbackConfiguration
-const initialConfigurationRevision = storedConfigurations.value?.revision ?? 0
 const initialShareHash = typeof window === 'undefined' ? { kind: 'empty' as const } : parseShareHash(window.location.hash)
 const storedShareWorkspace = initialShareHash.kind === 'valid'
   ? readStoredShareWorkspace(initialShareHash.hash)
@@ -166,9 +204,6 @@ const initialShareConfiguration = initialShareHash.kind === 'valid'
 const initialShareWorkspace = initialShareHash.kind === 'valid' && initialShareConfiguration
   ? { hash: initialShareHash.hash, configuration: initialShareConfiguration }
   : null
-const initialConfigurations = initialShareConfiguration
-  ? [initialShareConfiguration, ...localConfigurations]
-  : localConfigurations
 const initialConfiguration = initialShareConfiguration ?? localConfiguration
 const initialStorageNotice: StorageNotice | null = storedShareWorkspace.error
   ? 'share-read'
@@ -178,6 +213,22 @@ const initialStorageNotice: StorageNotice | null = storedShareWorkspace.error
 const initialShareInputInvalid = initialShareHash.kind === 'invalid'
 
 const grid = createGridStore(initialConfiguration, storedPreferences.value?.volume ?? 100)
+
+function syncGridWithCurrentWorkspace(): void {
+  const currentStoredConfigurations = readStoredConfigurations()
+  const currentLocalConfigurations = currentStoredConfigurations.value?.configurations ?? [fallbackConfiguration]
+  const currentActiveConfiguration = currentLocalConfigurations.find(configuration => (
+    configuration.id === currentStoredConfigurations.value?.activeId
+  )) ?? currentLocalConfigurations[0] ?? fallbackConfiguration
+  const currentStoredPreferences = readStoredPreferences()
+  grid.setState(current => ({
+    config: initialShareConfiguration ?? currentActiveConfiguration,
+    playback: setPlaybackVolume(
+      resetPlayback(current.playback),
+      currentStoredPreferences.value?.volume ?? 100,
+    ),
+  }))
+}
 
 type StreamFullscreenSession = {
   streamId: string
@@ -225,21 +276,147 @@ function activeLanguage(language: string | undefined): Language {
   return language === 'en' ? 'en' : 'zh-Hant'
 }
 
+function rebaseConfigurationUpdate(
+  currentConfigurations: Configuration[],
+  nextConfigurations: Configuration[],
+  deletedConfigurationIds: ReadonlySet<string>,
+  latestLocalConfigurations: Configuration[] = nextConfigurations,
+): Configuration[] {
+  const desiredById = new Map(nextConfigurations.map(configuration => [configuration.id, configuration]))
+  for (const configuration of latestLocalConfigurations) desiredById.set(configuration.id, configuration)
+  const currentIds = new Set(currentConfigurations.map(configuration => configuration.id))
+  const addedIds = new Set<string>()
+  return [
+    ...currentConfigurations
+      .filter(configuration => !deletedConfigurationIds.has(configuration.id))
+      .map(configuration => desiredById.get(configuration.id) ?? configuration),
+    ...[...nextConfigurations, ...latestLocalConfigurations].filter(configuration => {
+      if (currentIds.has(configuration.id) || deletedConfigurationIds.has(configuration.id) || addedIds.has(configuration.id)) return false
+      addedIds.add(configuration.id)
+      return true
+    }),
+  ]
+}
+
+function configurationsEqual(left: Configuration, right: Configuration): boolean {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function storedPreferencesEqual(left: StoredPreferences, right: StoredPreferences): boolean {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function storedPreferencesNullableEqual(
+  left: StoredPreferences | null,
+  right: StoredPreferences | null,
+): boolean {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function createPendingWorkspacePreferences(
+  preferences: StoredPreferences,
+  language: Language,
+  generation: number,
+  preserveLanguage = false,
+): PendingWorkspacePreferences {
+  return {
+    preferences,
+    language,
+    preserveLanguage,
+    generation,
+    baselinePreferences: readStoredPreferences().value,
+    baselineLanguage: readStoredLanguage(),
+  }
+}
+
+function pendingWorkspacePreferencesAreCurrent(pending: PendingWorkspacePreferences): boolean {
+  const currentPreferences = readStoredPreferences()
+  const preferencesMatch = currentPreferences.error === undefined
+    && storedPreferencesNullableEqual(currentPreferences.value, pending.baselinePreferences)
+  const currentLanguage = readStoredLanguage()
+  const languageMatch = currentLanguage === pending.baselineLanguage || currentLanguage === pending.language
+  return preferencesMatch && languageMatch
+}
+
+function preserveConcurrentConfigurationEdits(
+  baseConfigurations: Configuration[],
+  desiredConfigurations: Configuration[],
+  currentConfigurations: Configuration[],
+): Configuration[] {
+  const baseById = new Map(baseConfigurations.map(configuration => [configuration.id, configuration]))
+  const currentById = new Map(currentConfigurations.map(configuration => [configuration.id, configuration]))
+  const desiredIds = new Set(desiredConfigurations.map(configuration => configuration.id))
+  const merged = desiredConfigurations.map(configuration => {
+    const base = baseById.get(configuration.id)
+    const current = currentById.get(configuration.id)
+    return base && current && !configurationsEqual(base, current) ? current : configuration
+  })
+  return [
+    ...merged,
+    ...currentConfigurations.filter(configuration => (
+      !baseById.has(configuration.id) && !desiredIds.has(configuration.id)
+    )),
+  ]
+}
+
 function getConfigurationLockManager(): ConfigurationLockManager | null {
   if (typeof navigator === 'undefined') return null
   return (navigator as { locks?: ConfigurationLockManager }).locks ?? null
 }
 
-function LanguageControl({ onStorageFailure }: { onStorageFailure: (notice: StorageNotice) => void }) {
+function queueLanguagePersistence(nextLanguage: Language): Promise<boolean> {
+  const queued = languagePersistenceQueue.then(() => {
+    if (latestLanguageRequest !== nextLanguage) return true
+    const canWrite = () => (
+      latestLanguageRequest === nextLanguage
+      && (!languagePersistenceBaselineSet
+        || (() => {
+          const currentLanguage = readStoredLanguage()
+          return currentLanguage === languagePersistenceBaseline || currentLanguage === nextLanguage
+        })())
+    )
+    if (!canWrite()) return false
+    let attemptedWrite = false
+    const result = writeStoredLanguageWithLock(nextLanguage, () => {
+      if (!canWrite()) return false
+      attemptedWrite = true
+      return true
+    })
+    return result.then(saved => (
+      latestLanguageRequest === nextLanguage ? attemptedWrite && saved : true
+    ))
+  })
+  languagePersistenceQueue = queued.then(() => undefined, () => undefined)
+  return queued
+}
+
+function LanguageControl({
+  disabled,
+  onStorageFailure,
+}: {
+  disabled: boolean
+  onStorageFailure: (notice: StorageNotice) => void
+}) {
   const { t, i18n } = useTranslation()
   const language = activeLanguage(i18n.resolvedLanguage ?? i18n.language)
 
   async function changeLanguage(nextLanguage: Language) {
+    latestLanguageRequest = nextLanguage
+    languagePersistencePending = true
+    languagePersistenceBaseline = readStoredLanguage()
+    languagePersistenceBaselineSet = true
     try {
       await i18n.changeLanguage(nextLanguage)
-      if (!writeStoredLanguage(nextLanguage)) onStorageFailure('language')
+      const saved = await queueLanguagePersistence(nextLanguage)
+      if (latestLanguageRequest === nextLanguage) {
+        if (!saved) onStorageFailure('language')
+        else languagePersistencePending = false
+      }
     } catch {
-      onStorageFailure('language')
+      if (latestLanguageRequest === nextLanguage) {
+        languagePersistencePending = false
+        onStorageFailure('language')
+      }
     }
   }
 
@@ -250,6 +427,7 @@ function LanguageControl({ onStorageFailure }: { onStorageFailure: (notice: Stor
         aria-label={t('language.label')}
         data-testid="language-select"
         value={language}
+        disabled={disabled}
         onChange={event => void changeLanguage(event.target.value as Language)}
       >
         <option value="zh-Hant">{t('language.chinese')}</option>
@@ -306,9 +484,11 @@ function PolicyDocument() {
 }
 
 function AppHeader({
+  configurationMutationBusy,
   showPolicy,
   onStorageFailure,
 }: {
+  configurationMutationBusy: boolean
   showPolicy: boolean
   onStorageFailure: (notice: StorageNotice) => void
 }) {
@@ -338,7 +518,7 @@ function AppHeader({
             })}
           </span>
         )}
-        <LanguageControl onStorageFailure={onStorageFailure} />
+        <LanguageControl disabled={configurationMutationBusy} onStorageFailure={onStorageFailure} />
         {showPolicy && (
           <details className="policy-entry" data-testid="policy-entry">
             <summary>{t('policy.entry')}</summary>
@@ -634,16 +814,34 @@ const collisionDetectionStrategy: CollisionDetection = args => {
   return pointerCollisions.length > 0 ? pointerCollisions : closestCenter(args)
 }
 
-function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNotice) => void }) {
-  const { t } = useTranslation()
+function Workspace({
+  onConfigurationMutationBusyChange,
+  onStorageFailure,
+}: {
+  onConfigurationMutationBusyChange: (busy: boolean) => void
+  onStorageFailure: (notice: StorageNotice) => void
+}) {
+  const currentStoredConfigurations = readStoredConfigurations()
+  const currentStoredPreferences = readStoredPreferences()
+  const liveLocalConfigurations = currentStoredConfigurations.value?.configurations ?? [fallbackConfiguration]
+  const liveActiveConfigurationId = currentStoredConfigurations.value?.activeId ?? liveLocalConfigurations[0]?.id ?? fallbackConfiguration.id
+  const liveConfigurationRevision = currentStoredConfigurations.value?.revision ?? 0
+  const liveInitialConfigurations = initialShareWorkspace
+    ? [initialShareWorkspace.configuration, ...liveLocalConfigurations]
+    : liveLocalConfigurations
+  const { i18n, t } = useTranslation()
   const config = useStore(grid, state => state.config)
   const playback = useStore(grid, state => state.playback)
   const playerRegistry = useRef(createPlayerRegistry(createYouTubePlayer)).current
-  const [configurations, setConfigurations] = useState<Configuration[]>(() => initialConfigurations)
+  const [configurations, setConfigurations] = useState<Configuration[]>(() => liveInitialConfigurations)
   const configurationsRef = useRef(configurations)
-  const localConfigurationsRef = useRef(localConfigurations)
+  const localConfigurationsRef = useRef(liveLocalConfigurations)
   const shareWorkspaceRef = useRef(initialShareWorkspace)
-  const configurationRevision = useRef(initialConfigurationRevision)
+  const configurationRevision = useRef(liveConfigurationRevision)
+  const activeLocalConfigurationId = useRef(liveActiveConfigurationId)
+  const deletedConfigurationIds = useRef(new Set<string>())
+  const pendingWorkspacePreferences = useRef<PendingWorkspacePreferences | null>(null)
+  const workspacePreferencesGeneration = useRef(0)
   const configurationPersistenceQueue = useRef(Promise.resolve())
   const [configurationName, setConfigurationName] = useState(config.name)
   const [drafts, setDrafts] = useState<Record<number, Draft>>({})
@@ -657,13 +855,17 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
     initialShareInputInvalid ? t('workspace.shareInvalid') : null
   ))
   const [shareLink, setShareLink] = useState<string | null>(null)
-  const performanceWarningShown = useRef(storedPreferences.value?.performanceWarningShown ?? false)
+  const [configurationMutationBusy, setConfigurationMutationBusy] = useState(false)
+  const performanceWarningShown = useRef(currentStoredPreferences.value?.performanceWarningShown ?? false)
   const previousMuted = useRef(new Map<string, boolean>())
   const gridViewportRef = useRef<HTMLDivElement>(null)
   const fullscreenSession = useRef<StreamFullscreenSession | null>(null)
   const configurationMutationInFlight = useRef(false)
+  const pendingVolume = useRef<number | null>(null)
+  const pendingPerformanceWarningShown = useRef<boolean | null>(null)
   const toolbarHideTimer = useRef<number | null>(null)
   const lastAudioSource = useRef<string | null>(null)
+  const backupFileInputRef = useRef<HTMLInputElement>(null)
   const slotRefs = useRef<Record<number, HTMLElement | null>>({})
   const urlInputRefs = useRef<Record<number, HTMLInputElement | null>>({})
   const mode = getLayoutMode(config.layout)
@@ -672,6 +874,11 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
   const streamCount = getStreamCount(config)
   const primarySlot = getPrimarySlot(config)
   const isTemporaryShareWorkspace = config.id === SHARE_WORKSPACE_ID
+
+  function setConfigurationBusy(busy: boolean): void {
+    setConfigurationMutationBusy(busy)
+    onConfigurationMutationBusyChange(busy)
+  }
 
   function displayConfigurations(
     nextLocalConfigurations = localConfigurationsRef.current,
@@ -710,6 +917,7 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
   async function persistConfigurationsNow(
     nextConfigurations: Configuration[],
     activeId: string,
+    options: ConfigurationPersistenceOptions = {},
   ): Promise<ConfigurationPersistenceResult> {
     const locks = getConfigurationLockManager()
     if (!locks) {
@@ -717,8 +925,12 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
       return 'memory-only'
     }
 
+    let cancelled = false
+    let timedOut = false
+    let timeoutId: number | null = null
     try {
-      return await locks.request('streamgrid-configurations', async () => {
+      const lockRequest = locks.request(CONFIGURATION_LOCK_NAME, async () => {
+        if (cancelled) return 'memory-only'
         const current = readStoredConfigurations()
         if (current.error === 'unavailable') {
           onStorageFailure('workspace-write')
@@ -738,43 +950,154 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
         }
 
         const revision = current.value?.revision ?? configurationRevision.current
-        const result = writeStoredConfigurations({
-          version: 1,
-          revision: revision + 1,
-          activeId,
-          configurations: nextConfigurations,
-        } satisfies StoredConfigurations)
+        const configurationsToWrite = options.preserveCurrentConfigurations
+          ? current.value
+            ? rebaseConfigurationUpdate(
+              current.value.configurations,
+              nextConfigurations,
+              deletedConfigurationIds.current,
+              localConfigurationsRef.current,
+            )
+            : localConfigurationsRef.current
+          : nextConfigurations
+        const activeIdCandidates = options.preserveCurrentConfigurations && current.value
+          ? [activeLocalConfigurationId.current, activeId, current.value.activeId]
+          : [activeId]
+        const activeIdToWrite = activeIdCandidates.find(candidate => (
+          configurationsToWrite.some(configuration => configuration.id === candidate)
+        )) ?? configurationsToWrite[0]?.id ?? activeId
+        const preferencesRequestIsCurrent = options.preferencesGeneration === undefined
+          || options.preferencesGeneration === workspacePreferencesGeneration.current
+        const pendingPreferencesAtWrite = preferencesRequestIsCurrent
+          ? pendingWorkspacePreferences.current
+          : null
+        const pendingPreferencesAreCurrent = pendingPreferencesAtWrite
+          ? pendingWorkspacePreferencesAreCurrent(pendingPreferencesAtWrite)
+          : false
+        const currentStoredPreferences = readStoredPreferences()
+        const explicitPreferencesIsCurrent = options.preferences === undefined
+          || options.preferencesBaseline === undefined
+          || (currentStoredPreferences.error === undefined
+            && (
+              storedPreferencesNullableEqual(currentStoredPreferences.value, options.preferencesBaseline)
+              || storedPreferencesNullableEqual(currentStoredPreferences.value, options.preferences)
+            ))
+        const currentStoredLanguage = readStoredLanguage()
+        const explicitLanguageIsCurrent = options.language === undefined
+          || options.languageBaseline === undefined
+          || currentStoredLanguage === options.languageBaseline
+          || currentStoredLanguage === options.language
+        const preferencesToWrite = preferencesRequestIsCurrent && explicitPreferencesIsCurrent
+          ? options.preferences ?? (pendingPreferencesAreCurrent ? pendingPreferencesAtWrite?.preferences : undefined)
+          : undefined
+        const languageToWrite = preferencesRequestIsCurrent && explicitLanguageIsCurrent
+          ? options.language ?? (pendingPreferencesAreCurrent ? pendingPreferencesAtWrite?.language : undefined)
+          : undefined
+        const result = writeStoredWorkspace({
+          configurations: {
+            version: 1,
+            revision: revision + 1,
+            activeId: activeIdToWrite,
+            configurations: configurationsToWrite,
+          } satisfies StoredConfigurations,
+          preferences: preferencesToWrite,
+          language: languageToWrite,
+        })
         if (!result.ok) {
-          onStorageFailure('workspace-write')
-          return 'memory-only'
+          onStorageFailure(result.error === 'partial' ? 'workspace-uncertain' : 'workspace-write')
+          return result.error === 'partial' ? 'storage-uncertain' : 'memory-only'
         }
         configurationRevision.current = revision + 1
+        if (!options.preserveCurrentConfigurations) activeLocalConfigurationId.current = activeIdToWrite
+        if (pendingPreferencesAtWrite && pendingWorkspacePreferences.current === pendingPreferencesAtWrite) {
+          if (
+            !pendingPreferencesAreCurrent
+            || (
+              preferencesToWrite
+              && storedPreferencesEqual(pendingPreferencesAtWrite.preferences, preferencesToWrite)
+              && (!languageToWrite || languageToWrite === pendingPreferencesAtWrite.language)
+            )
+          ) {
+            pendingWorkspacePreferences.current = null
+          }
+        }
         return 'saved'
       })
+      void lockRequest.catch(() => undefined)
+      const timeoutRequest = new Promise<ConfigurationPersistenceResult>(resolve => {
+        timeoutId = window.setTimeout(() => {
+          cancelled = true
+          timedOut = true
+          onStorageFailure('workspace-write')
+          resolve('memory-only')
+        }, CONFIGURATION_PERSISTENCE_TIMEOUT_MS)
+      })
+      return await Promise.race([lockRequest, timeoutRequest])
     } catch {
       onStorageFailure('workspace-write')
       return 'memory-only'
+    } finally {
+      if (timeoutId !== null) window.clearTimeout(timeoutId)
+      if (timedOut) cancelled = true
     }
   }
 
   function persistConfigurations(
     nextConfigurations: Configuration[],
     activeId: string,
+    options: ConfigurationPersistenceOptions = {},
   ): Promise<ConfigurationPersistenceResult> {
     const queued = configurationPersistenceQueue.current.then(() => (
-      persistConfigurationsNow(nextConfigurations, activeId)
+      persistConfigurationsNow(nextConfigurations, activeId, options)
     ))
     configurationPersistenceQueue.current = queued.then(() => undefined, () => undefined)
     return queued
   }
 
   function persistPreferences(volume: number, warningShown = performanceWarningShown.current): void {
-    const result = writeStoredPreferences({
+    if (configurationMutationInFlight.current) {
+      pendingPerformanceWarningShown.current = pendingPerformanceWarningShown.current === true || warningShown
+      return
+    }
+
+    const preferences: StoredPreferences = {
       version: 1,
       volume,
       performanceWarningShown: warningShown,
-    })
-    if (!result.ok) onStorageFailure('workspace-write')
+    }
+    const previousPendingPreferences = pendingWorkspacePreferences.current
+    const preservePendingLanguage = Boolean(
+      previousPendingPreferences?.preserveLanguage
+      && latestLanguageRequest === previousPendingPreferences.language,
+    )
+    const language = preservePendingLanguage
+      ? previousPendingPreferences!.language
+      : activeLanguage(i18n.resolvedLanguage ?? i18n.language)
+    const generation = workspacePreferencesGeneration.current + 1
+    workspacePreferencesGeneration.current = generation
+    const pendingPreferences = createPendingWorkspacePreferences(
+      preferences,
+      language,
+      generation,
+      preservePendingLanguage,
+    )
+    if (preservePendingLanguage) {
+      pendingPreferences.baselinePreferences = previousPendingPreferences!.baselinePreferences
+      pendingPreferences.baselineLanguage = previousPendingPreferences!.baselineLanguage
+    }
+    pendingWorkspacePreferences.current = pendingPreferences
+    void persistConfigurations(
+      localConfigurationsRef.current,
+      activeLocalConfigurationId.current,
+      {
+        preferences,
+        preferencesBaseline: pendingPreferences.baselinePreferences,
+        language,
+        languageBaseline: pendingPreferences.baselineLanguage,
+        preferencesGeneration: generation,
+        preserveCurrentConfigurations: true,
+      },
+    )
   }
 
   async function resetFullscreenState(): Promise<boolean> {
@@ -809,32 +1132,57 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
 
   async function commitLocalConfiguration(
     nextConfig: Configuration,
+    baseLocalConfigurations: Configuration[],
     nextLocalConfigurations: Configuration[],
     shouldResetPlayback: boolean,
     shouldLeaveShareWorkspace: boolean,
   ): Promise<boolean> {
     if (configurationMutationInFlight.current) return false
+    const removedConfigurationIds = baseLocalConfigurations
+      .filter(configuration => !nextLocalConfigurations.some(next => next.id === configuration.id))
+      .map(configuration => configuration.id)
+    for (const id of removedConfigurationIds) deletedConfigurationIds.current.add(id)
+    let commitApplied = false
     configurationMutationInFlight.current = true
+    setConfigurationBusy(true)
     try {
       if (shouldResetPlayback && !(await resetFullscreenState())) return false
-      const persistenceResult = await persistConfigurations(nextLocalConfigurations, nextConfig.id)
+      const configurationsAtPersistenceStart = preserveConcurrentConfigurationEdits(
+        baseLocalConfigurations,
+        nextLocalConfigurations,
+        localConfigurationsRef.current,
+      )
+      const persistenceResult = await persistConfigurations(configurationsAtPersistenceStart, nextConfig.id)
       if (persistenceResult === 'conflict') return false
       if (shouldLeaveShareWorkspace && persistenceResult !== 'saved') return false
-      localConfigurationsRef.current = nextLocalConfigurations
+      const configurationsWithConcurrentEdits = preserveConcurrentConfigurationEdits(
+        baseLocalConfigurations,
+        nextLocalConfigurations,
+        localConfigurationsRef.current,
+      )
+      const displayedNextConfig = configurationsWithConcurrentEdits.find(configuration => configuration.id === nextConfig.id) ?? nextConfig
+      localConfigurationsRef.current = configurationsWithConcurrentEdits
+      activeLocalConfigurationId.current = nextConfig.id
       if (shouldLeaveShareWorkspace) leaveShareWorkspace()
-      configurationsRef.current = displayConfigurations(nextLocalConfigurations)
+      configurationsRef.current = displayConfigurations(configurationsWithConcurrentEdits)
       setConfigurations(configurationsRef.current)
       if (shouldResetPlayback) {
         grid.setState(current => ({
-          config: nextConfig,
+          config: displayedNextConfig,
           playback: resetPlayback(current.playback),
         }))
       } else {
-        grid.setState({ config: nextConfig })
+        grid.setState({ config: displayedNextConfig })
       }
+      commitApplied = true
       return true
     } finally {
+      if (!commitApplied) {
+        for (const id of removedConfigurationIds) deletedConfigurationIds.current.delete(id)
+      }
       configurationMutationInFlight.current = false
+      setConfigurationBusy(false)
+      flushPendingVolume()
     }
   }
 
@@ -856,13 +1204,16 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
     ))
     const previousConfigurations = configurationsRef.current
     const previousConfig = grid.getState().config
+    const previousActiveId = activeLocalConfigurationId.current
     localConfigurationsRef.current = nextLocalConfigurations
+    activeLocalConfigurationId.current = nextConfig.id
     configurationsRef.current = displayConfigurations(nextLocalConfigurations)
     setConfigurations(configurationsRef.current)
     grid.setState({ config: nextConfig })
-    void persistConfigurations(nextLocalConfigurations, nextConfig.id).then(result => {
+    void persistConfigurations(nextLocalConfigurations, nextConfig.id, { preserveCurrentConfigurations: true }).then(result => {
       if (result !== 'conflict' || grid.getState().config !== nextConfig) return
       localConfigurationsRef.current = previousLocalConfigurations
+      activeLocalConfigurationId.current = previousActiveId
       configurationsRef.current = previousConfigurations
       setConfigurations(previousConfigurations)
       grid.setState({ config: previousConfig })
@@ -873,6 +1224,7 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
   }
 
   async function switchConfiguration(id: string): Promise<void> {
+    if (configurationMutationInFlight.current) return
     const nextConfig = configurationsRef.current.find(configuration => configuration.id === id)
     if (!nextConfig || nextConfig.id === grid.getState().config.id) return
     if (nextConfig.id === SHARE_WORKSPACE_ID) {
@@ -880,6 +1232,7 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
       grid.setState(current => ({ config: nextConfig, playback: resetPlayback(current.playback) }))
     } else if (!(await commitLocalConfiguration(
       nextConfig,
+      localConfigurationsRef.current,
       localConfigurationsRef.current,
       true,
       grid.getState().config.id === SHARE_WORKSPACE_ID,
@@ -892,11 +1245,12 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
   async function addConfiguration(): Promise<void> {
     const currentConfigurations = localConfigurationsRef.current
     const nextConfig = createBlankConfiguration(
-      nextConfigurationId(currentConfigurations),
+      nextConfigurationId(currentConfigurations, deletedConfigurationIds.current),
       t('workspace.newConfigurationName'),
     )
     if (!(await commitLocalConfiguration(
       nextConfig,
+      currentConfigurations,
       [...currentConfigurations, nextConfig],
       true,
       grid.getState().config.id === SHARE_WORKSPACE_ID,
@@ -911,11 +1265,12 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
     const currentConfig = grid.getState().config
     const nextConfig = cloneConfiguration(
       currentConfig,
-      nextConfigurationId(currentConfigurations),
+      nextConfigurationId(currentConfigurations, deletedConfigurationIds.current),
       `${configurationLabel(currentConfig, t)} ${t('workspace.copySuffix')}`,
     )
     if (!(await commitLocalConfiguration(
       nextConfig,
+      currentConfigurations,
       [...currentConfigurations, nextConfig],
       true,
       currentConfig.id === SHARE_WORKSPACE_ID,
@@ -933,7 +1288,7 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
     const nextConfigurations = currentConfigurations.filter(configuration => configuration.id !== currentConfig.id)
     const nextConfig = nextConfigurations[Math.min(Math.max(currentIndex, 0), nextConfigurations.length - 1)]
     if (!nextConfig) return
-    if (!(await commitLocalConfiguration(nextConfig, nextConfigurations, true, false))) return
+    if (!(await commitLocalConfiguration(nextConfig, currentConfigurations, nextConfigurations, true, false))) return
     setConfigurationName(nextConfig.name)
     setDrafts({})
     setErrors({})
@@ -954,10 +1309,10 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
     const currentConfig = grid.getState().config
     const nextConfig = cloneConfiguration(
       currentConfig,
-      nextConfigurationId(currentConfigurations),
+      nextConfigurationId(currentConfigurations, deletedConfigurationIds.current),
       `${configurationLabel(currentConfig, t)} ${t('workspace.copySuffix')}`,
     )
-    if (!(await commitLocalConfiguration(nextConfig, [...currentConfigurations, nextConfig], true, true))) return
+    if (!(await commitLocalConfiguration(nextConfig, currentConfigurations, [...currentConfigurations, nextConfig], true, true))) return
     setConfigurationName(nextConfig.name)
     setDrafts({})
     setErrors({})
@@ -982,6 +1337,183 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
     } catch {
       setShareLink(null)
       setImportNotice(t('workspace.shareTooLarge'))
+    }
+  }
+
+  function backupErrorMessage(error: 'malformed' | 'unknown-version' | 'invalid'): string {
+    switch (error) {
+      case 'unknown-version':
+        return t('workspace.backupUnknownVersion')
+      case 'malformed':
+        return t('workspace.backupMalformed')
+      case 'invalid':
+      default:
+        return t('workspace.backupInvalid')
+    }
+  }
+
+  function exportBackup(): void {
+    const activeId = localConfigurationsRef.current.some(configuration => configuration.id === activeLocalConfigurationId.current)
+      ? activeLocalConfigurationId.current
+      : localConfigurationsRef.current[0]?.id
+    if (!activeId) {
+      setImportNotice(t('workspace.backupInvalid'))
+      return
+    }
+
+    try {
+      const backup = createBackupFile(
+        localConfigurationsRef.current,
+        activeId,
+        {
+          language: activeLanguage(i18n.resolvedLanguage ?? i18n.language),
+          volume: playback.volume,
+          performanceWarningShown: performanceWarningShown.current,
+        },
+      )
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'streamgrid-backup-v1.json'
+      document.body.append(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 0)
+      setImportNotice(t('workspace.backupExported'))
+    } catch {
+      setImportNotice(t('workspace.backupReadFailure'))
+    }
+  }
+
+  async function importBackup(backup: BackupFile): Promise<void> {
+    if (configurationMutationInFlight.current) return
+    const currentConfig = grid.getState().config
+    const keepShareWorkspace = currentConfig.id === SHARE_WORKSPACE_ID
+    const previousLatestLanguageRequest = latestLanguageRequest
+    const previousLanguagePersistencePending = languagePersistencePending
+    const previousLanguagePersistenceBaseline = languagePersistenceBaseline
+    const previousLanguagePersistenceBaselineSet = languagePersistenceBaselineSet
+    const previousPendingPreferences = pendingWorkspacePreferences.current
+    const previousPreferencesGeneration = workspacePreferencesGeneration.current
+    let importApplied = false
+    configurationMutationInFlight.current = true
+    setConfigurationBusy(true)
+    try {
+      if (!keepShareWorkspace && !(await resetFullscreenState())) return
+      latestLanguageRequest = backup.preferences.language
+      const importedPreferences: StoredPreferences = {
+        version: 1,
+        volume: backup.preferences.volume,
+        performanceWarningShown: backup.preferences.performanceWarningShown,
+      }
+      const importPreferencesGeneration = previousPreferencesGeneration + 1
+      workspacePreferencesGeneration.current = importPreferencesGeneration
+      const importPendingPreferences = createPendingWorkspacePreferences(
+        importedPreferences,
+        backup.preferences.language,
+        importPreferencesGeneration,
+        true,
+      )
+      pendingWorkspacePreferences.current = importPendingPreferences
+      const merged = mergeBackup(
+        localConfigurationsRef.current,
+        activeLocalConfigurationId.current,
+        backup,
+        deletedConfigurationIds.current,
+      )
+      const nextConfig = merged.configurations.find(configuration => configuration.id === merged.activeId)
+      if (!nextConfig) {
+        setImportNotice(t('workspace.backupInvalid'))
+        return
+      }
+      const persistenceResult = await persistConfigurations(
+        merged.configurations,
+        merged.activeId,
+        {
+          preferences: importedPreferences,
+          preferencesBaseline: importPendingPreferences.baselinePreferences,
+          language: backup.preferences.language,
+          languageBaseline: importPendingPreferences.baselineLanguage,
+          preferencesGeneration: importPreferencesGeneration,
+        },
+      )
+      if (persistenceResult === 'conflict') return
+      importApplied = true
+      languagePersistencePending = false
+
+      const latestLocalConfigurations = localConfigurationsRef.current
+      const configurationsWithConcurrentEdits = merged.configurations.map(configuration => (
+        latestLocalConfigurations.find(current => current.id === configuration.id) ?? configuration
+      ))
+
+      localConfigurationsRef.current = configurationsWithConcurrentEdits
+      activeLocalConfigurationId.current = merged.activeId
+      configurationsRef.current = displayConfigurations(configurationsWithConcurrentEdits)
+      setConfigurations(configurationsRef.current)
+      performanceWarningShown.current = backup.preferences.performanceWarningShown
+
+      if (keepShareWorkspace) {
+        grid.setState(current => ({
+          playback: setPlaybackVolume(current.playback, backup.preferences.volume),
+        }))
+      } else {
+        grid.setState(current => ({
+          config: nextConfig,
+          playback: setPlaybackVolume(resetPlayback(current.playback), backup.preferences.volume),
+        }))
+        setConfigurationName(nextConfig.name)
+        setDrafts({})
+        setErrors({})
+      }
+
+      try {
+        await i18n.changeLanguage(backup.preferences.language)
+      } catch {
+        onStorageFailure('language')
+      }
+      setImportNotice(
+        persistenceResult === 'saved'
+          ? i18n.t('workspace.backupImported')
+          : persistenceResult === 'storage-uncertain'
+            ? i18n.t('workspace.backupImportedStorageUncertain')
+            : i18n.t('workspace.backupImportedMemoryOnly'),
+      )
+    } finally {
+      if (!importApplied) {
+        workspacePreferencesGeneration.current = previousPreferencesGeneration
+        pendingWorkspacePreferences.current = previousPendingPreferences
+        latestLanguageRequest = previousLatestLanguageRequest
+        languagePersistencePending = previousLanguagePersistencePending
+        languagePersistenceBaseline = previousLanguagePersistenceBaseline
+        languagePersistenceBaselineSet = previousLanguagePersistenceBaselineSet
+        if (previousLanguagePersistencePending && previousLatestLanguageRequest) {
+          if (!(await queueLanguagePersistence(previousLatestLanguageRequest))) {
+            if (latestLanguageRequest === previousLatestLanguageRequest) onStorageFailure('language')
+          }
+        }
+      }
+      configurationMutationInFlight.current = false
+      setConfigurationBusy(false)
+      flushPendingVolume()
+    }
+  }
+
+  async function handleBackupFileChange(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const input = event.currentTarget
+    const file = input.files?.[0]
+    input.value = ''
+    if (!file) return
+
+    try {
+      const parsed = parseBackupText(await file.text())
+      if (!parsed.ok) {
+        setImportNotice(backupErrorMessage(parsed.error))
+        return
+      }
+      await importBackup(parsed.value)
+    } catch {
+      setImportNotice(t('workspace.backupReadFailure'))
     }
   }
 
@@ -1404,7 +1936,23 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
   function changeVolume(value: string) {
     const nextPlayback = setPlaybackVolume(grid.getState().playback, Number(value))
     grid.setState({ playback: nextPlayback })
+    if (configurationMutationInFlight.current) {
+      pendingVolume.current = nextPlayback.volume
+      return
+    }
     persistPreferences(nextPlayback.volume)
+  }
+
+  function flushPendingVolume(): void {
+    const volume = pendingVolume.current
+    const warningShown = pendingPerformanceWarningShown.current
+    if (volume === null && warningShown === null) return
+    pendingVolume.current = null
+    pendingPerformanceWarningShown.current = null
+    if (warningShown !== null) performanceWarningShown.current = warningShown
+    const nextVolume = volume ?? grid.getState().playback.volume
+    grid.setState(current => ({ playback: setPlaybackVolume(current.playback, nextVolume) }))
+    persistPreferences(nextVolume, warningShown ?? performanceWarningShown.current)
   }
 
   function toggleSlotAudio(streamId: string) {
@@ -1444,6 +1992,7 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
                 aria-label={t('workspace.configuration')}
                 data-testid="configuration-select"
                 value={config.id}
+                disabled={configurationMutationBusy}
               onChange={event => { void switchConfiguration(event.target.value) }}
               >
                 {configurations.map(configuration => (
@@ -1469,26 +2018,42 @@ function Workspace({ onStorageFailure }: { onStorageFailure: (notice: StorageNot
               </div>
             </form>
             <div className="configuration-actions">
-              <button type="button" className="toolbar-action" data-testid="new-configuration" onClick={addConfiguration}>
+              <button type="button" className="toolbar-action" data-testid="new-configuration" disabled={configurationMutationBusy} onClick={addConfiguration}>
                 {t('workspace.newConfiguration')}
               </button>
-              <button type="button" className="toolbar-action" data-testid="duplicate-configuration" onClick={duplicateConfiguration}>
+              <button type="button" className="toolbar-action" data-testid="duplicate-configuration" disabled={configurationMutationBusy} onClick={duplicateConfiguration}>
                 {t('workspace.duplicateConfiguration')}
               </button>
               <button
                 type="button"
                 className="toolbar-action"
                 data-testid="delete-configuration"
-                disabled={localConfigurationsRef.current.length <= 1 || isTemporaryShareWorkspace}
+                disabled={configurationMutationBusy || localConfigurationsRef.current.length <= 1 || isTemporaryShareWorkspace}
                 onClick={deleteConfiguration}
               >
                 {t('workspace.deleteConfiguration')}
               </button>
               {isTemporaryShareWorkspace && (
-                <button type="button" className="toolbar-action" data-testid="save-share-configuration" onClick={() => { void saveShareConfiguration() }}>
+                <button type="button" className="toolbar-action" data-testid="save-share-configuration" disabled={configurationMutationBusy} onClick={() => { void saveShareConfiguration() }}>
                   {t('workspace.saveShare')}
                 </button>
               )}
+              <button type="button" className="toolbar-action" data-testid="export-backup" disabled={configurationMutationBusy} onClick={exportBackup}>
+                <Download aria-hidden="true" size={15} strokeWidth={1.8} />
+                <span>{t('workspace.backupExport')}</span>
+              </button>
+              <button type="button" className="toolbar-action" data-testid="import-backup" disabled={configurationMutationBusy} onClick={() => backupFileInputRef.current?.click()}>
+                <Upload aria-hidden="true" size={15} strokeWidth={1.8} />
+                <span>{t('workspace.backupImport')}</span>
+              </button>
+              <input
+                ref={backupFileInputRef}
+                hidden
+                data-testid="backup-file-input"
+                type="file"
+                accept="application/json,.json"
+                onChange={event => { void handleBackupFileChange(event) }}
+              />
             </div>
           </div>
           <span className="layout-summary">
@@ -1807,6 +2372,7 @@ function App() {
   const { i18n, t } = useTranslation()
   const [consent, setConsent] = useState<ConsentState | 'unknown'>(() => readStoredConsent() ?? 'unknown')
   const [storageNotice, setStorageNotice] = useState<StorageNotice | null>(initialStorageNotice)
+  const [configurationMutationBusy, setConfigurationMutationBusy] = useState(false)
   const language = activeLanguage(i18n.resolvedLanguage ?? i18n.language)
 
   useEffect(() => {
@@ -1814,13 +2380,18 @@ function App() {
   }, [language])
 
   function handleConsent(nextConsent: ConsentState) {
+    if (nextConsent === 'granted') syncGridWithCurrentWorkspace()
     setConsent(nextConsent)
     if (!writeStoredConsent(nextConsent)) setStorageNotice('consent')
   }
 
   return (
     <div className="app-shell">
-      <AppHeader showPolicy={consent === 'granted'} onStorageFailure={setStorageNotice} />
+      <AppHeader
+        configurationMutationBusy={configurationMutationBusy}
+        showPolicy={consent === 'granted'}
+        onStorageFailure={setStorageNotice}
+      />
       {storageNotice && (
         <div className="storage-notice" role="status">
           <span>
@@ -1832,6 +2403,8 @@ function App() {
                   ? t('consent.storageWorkspaceReadFailure')
                   : storageNotice === 'workspace-conflict'
                     ? t('consent.storageWorkspaceConflict')
+                  : storageNotice === 'workspace-uncertain'
+                    ? t('consent.storageWorkspaceUncertain')
                   : storageNotice === 'share-read'
                     ? t('consent.storageShareReadFailure')
                     : storageNotice === 'share-write'
@@ -1842,7 +2415,10 @@ function App() {
         </div>
       )}
       {consent === 'granted' ? (
-        <Workspace onStorageFailure={setStorageNotice} />
+        <Workspace
+          onConfigurationMutationBusyChange={setConfigurationMutationBusy}
+          onStorageFailure={setStorageNotice}
+        />
       ) : (
         <ConsentGate declined={consent === 'declined'} onConsent={handleConsent} />
       )}

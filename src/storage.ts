@@ -1,4 +1,5 @@
 import { MAX_FIXED_STREAMS, MAX_LAYOUT_DIMENSION, type Configuration } from './store'
+import { isYouTubeVideoId } from './youtube'
 
 export type Language = 'zh-Hant' | 'en'
 export type ConsentState = 'granted' | 'declined'
@@ -8,6 +9,7 @@ export const STORAGE_VERSION = 1 as const
 export const CONFIGURATIONS_KEY = 'streamgrid.configurations'
 export const PREFERENCES_KEY = 'streamgrid.preferences'
 export const SHARE_WORKSPACE_KEY = 'streamgrid.share-workspace'
+export const CONFIGURATION_LOCK_NAME = 'streamgrid-configurations'
 
 export interface StoredConfigurations {
   version: typeof STORAGE_VERSION
@@ -35,7 +37,7 @@ export type StorageReadResult<T> = {
 
 export type StorageWriteResult =
   | { ok: true }
-  | { ok: false; error: StorageError }
+  | { ok: false; error: 'unavailable' | 'partial' }
 
 const LANGUAGE_KEY = 'streamgrid.language'
 const CONSENT_KEY = 'streamgrid.consent'
@@ -98,7 +100,7 @@ function isConfiguration(value: unknown): value is Configuration {
     if (slot !== null && typeof slot !== 'string') return false
     if (typeof slot === 'string') {
       if (fixedCapacity !== null && slotIndex >= fixedCapacity) return false
-      if (!value.streams[slot] || placedStreamIds.has(slot)) return false
+      if (!Object.hasOwn(value.streams, slot) || placedStreamIds.has(slot)) return false
       placedStreamIds.add(slot)
       occupiedSlots.add(slotIndex)
     }
@@ -106,14 +108,14 @@ function isConfiguration(value: unknown): value is Configuration {
 
   for (const [streamId, stream] of Object.entries(value.streams)) {
     if (!isRecord(stream)) return false
-    if (stream.id !== streamId || typeof stream.videoId !== 'string' || stream.videoId.length === 0) return false
+    if (stream.id !== streamId || typeof stream.videoId !== 'string' || !isYouTubeVideoId(stream.videoId)) return false
     if (stream.name !== undefined && typeof stream.name !== 'string') return false
   }
 
   const overflowSlots = new Set<number>()
   for (const entry of value.overflow) {
     if (!isRecord(entry)) return false
-    if (typeof entry.streamId !== 'string' || !value.streams[entry.streamId]) return false
+    if (typeof entry.streamId !== 'string' || !Object.hasOwn(value.streams, entry.streamId)) return false
     if (!isFiniteNumber(entry.originalSlot) || !Number.isInteger(entry.originalSlot) || entry.originalSlot < 0) return false
     if (fixedCapacity === null || entry.originalSlot < fixedCapacity) return false
     if (entry.originalSlot >= value.slots.length || occupiedSlots.has(entry.originalSlot) || overflowSlots.has(entry.originalSlot)) return false
@@ -169,6 +171,10 @@ function isStoredShareWorkspace(value: unknown): value is StoredShareWorkspace {
     && value.hash.length > 0
     && isConfiguration(value.configuration)
     && value.configuration.id === '__share__'
+}
+
+export function isValidConfiguration(value: unknown): value is Configuration {
+  return isConfiguration(value)
 }
 
 function getStorage(): Storage | null {
@@ -275,6 +281,57 @@ export function writeStoredPreferences(value: StoredPreferences): StorageWriteRe
   return writeRaw(PREFERENCES_KEY, value)
 }
 
+export interface StoredWorkspaceUpdate {
+  configurations: StoredConfigurations
+  preferences?: StoredPreferences
+  language?: Language
+}
+
+export function writeStoredWorkspace(value: StoredWorkspaceUpdate): StorageWriteResult {
+  const storage = getStorage()
+  if (!storage) return { ok: false, error: 'unavailable' }
+
+  const keys = [CONFIGURATIONS_KEY]
+  if (value.preferences) keys.push(PREFERENCES_KEY)
+  if (value.language) keys.push(LANGUAGE_KEY)
+  const previous = new Map<string, string | null>()
+  const attemptedKeys: string[] = []
+
+  try {
+    for (const key of keys) previous.set(key, storage.getItem(key))
+  } catch {
+    return { ok: false, error: 'unavailable' }
+  }
+
+  try {
+    attemptedKeys.push(CONFIGURATIONS_KEY)
+    storage.setItem(CONFIGURATIONS_KEY, JSON.stringify(value.configurations))
+    if (value.preferences) {
+      attemptedKeys.push(PREFERENCES_KEY)
+      storage.setItem(PREFERENCES_KEY, JSON.stringify(value.preferences))
+    }
+    if (value.language) {
+      attemptedKeys.push(LANGUAGE_KEY)
+      storage.setItem(LANGUAGE_KEY, value.language)
+    }
+    return { ok: true }
+  } catch {
+    let rollbackFailed = false
+    for (const key of attemptedKeys.reverse()) {
+      try {
+        const original = previous.get(key) ?? null
+        if (storage.getItem(key) === original) continue
+        if (original === null) storage.removeItem(key)
+        else storage.setItem(key, original)
+      } catch {
+        rollbackFailed = true
+        // Best-effort rollback; the caller still receives a failed write.
+      }
+    }
+    return { ok: false, error: rollbackFailed ? 'partial' : 'unavailable' }
+  }
+}
+
 export function readStoredShareWorkspace(hash: string): StorageReadResult<StoredShareWorkspace> {
   const raw = readSessionRaw(SHARE_WORKSPACE_KEY)
   if (raw.error) return { value: null, error: raw.error }
@@ -323,6 +380,31 @@ export function writeStoredLanguage(language: Language): boolean {
     if (!storage) return false
     storage.setItem(LANGUAGE_KEY, language)
     return true
+  } catch {
+    return false
+  }
+}
+
+type StorageLockManager = {
+  request<T>(name: string, callback: () => T | PromiseLike<T>): Promise<T>
+}
+
+export async function writeStoredLanguageWithLock(
+  language: Language,
+  shouldWrite: () => boolean = () => true,
+): Promise<boolean> {
+  if (!shouldWrite()) return true
+  const locks = typeof navigator === 'undefined'
+    ? null
+    : (navigator as Navigator & { locks?: StorageLockManager }).locks ?? null
+  if (!locks) {
+    return shouldWrite() ? writeStoredLanguage(language) : true
+  }
+
+  try {
+    return await locks.request(CONFIGURATION_LOCK_NAME, () => (
+      shouldWrite() ? writeStoredLanguage(language) : true
+    ))
   } catch {
     return false
   }

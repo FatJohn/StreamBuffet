@@ -1,5 +1,9 @@
 const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/
 
+export function isYouTubeVideoId(value: string): boolean {
+  return VIDEO_ID_PATTERN.test(value)
+}
+
 export function parseYouTubeUrl(value: string): string | null {
   const input = value.trim()
   if (!input) return null
@@ -25,7 +29,7 @@ export function parseYouTubeUrl(value: string): string | null {
     }
   }
 
-  return videoId && VIDEO_ID_PATTERN.test(videoId) ? videoId : null
+  return videoId && isYouTubeVideoId(videoId) ? videoId : null
 }
 
 export function canonicalYouTubeUrl(videoId: string): string {
