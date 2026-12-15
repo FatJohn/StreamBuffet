@@ -95,6 +95,7 @@ function isConfiguration(value: unknown): value is Configuration {
   const fixedCapacity = getFixedLayoutCapacity(value.layout)
   if (fixedCapacity !== null && value.slots.length < (value.layout.rows as number * (value.layout.columns as number))) return false
   const placedStreamIds = new Set<string>()
+  const videoIds = new Set<string>()
   const occupiedSlots = new Set<number>()
   for (const [slotIndex, slot] of value.slots.entries()) {
     if (slot !== null && typeof slot !== 'string') return false
@@ -109,6 +110,8 @@ function isConfiguration(value: unknown): value is Configuration {
   for (const [streamId, stream] of Object.entries(value.streams)) {
     if (!isRecord(stream)) return false
     if (stream.id !== streamId || typeof stream.videoId !== 'string' || !isYouTubeVideoId(stream.videoId)) return false
+    if (videoIds.has(stream.videoId)) return false
+    videoIds.add(stream.videoId)
     if (stream.name !== undefined && typeof stream.name !== 'string') return false
   }
 

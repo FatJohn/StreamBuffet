@@ -55,6 +55,10 @@ test('備份拒絕損壞 JSON、未知版本與非法影片 ID', () => {
   invalid.configurations[0]!.streams['stream-first']!.videoId = 'bad-video'
   expect(parseBackupText(JSON.stringify(invalid))).toEqual({ ok: false, error: 'invalid' })
 
+  const duplicateVideo = structuredClone(backup)
+  duplicateVideo.configurations[0]!.streams['stream-overflow']!.videoId = 'dQw4w9WgXcQ'
+  expect(parseBackupText(JSON.stringify(duplicateVideo))).toEqual({ ok: false, error: 'invalid' })
+
   const empty = structuredClone(backup)
   empty.configurations[0]!.slots = [null, null, null, null, null, null]
   empty.configurations[0]!.streams = {}
