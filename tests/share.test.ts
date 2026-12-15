@@ -125,3 +125,18 @@ test('非分享 hash 不影響一般入口', () => {
   expect(parseShareHash('#settings')).toEqual({ kind: 'empty' })
   expect(parseShareHash('#share')).toEqual({ kind: 'invalid', reason: 'malformed' })
 })
+
+test('自動排列九路分享不計新增用空格，也不截斷第十路', () => {
+  const snapshot: ShareSnapshot = {
+    version: 1,
+    layout: { rows: 3, columns: 3, mode: 'auto', variant: 'grid' },
+    slots: Array.from({ length: 9 }, (_, i) => ({ videoId: String(i).padStart(11, '0'), name: String(i) })),
+    primarySlot: null,
+  }
+  const config = configurationFromShare(snapshot)
+  const result = parseShareHash(encodeShareHash(config))
+  expect(result.kind === 'valid' && result.snapshot).toEqual(snapshot)
+  config.slots.push('extra')
+  config.streams.extra = { id: 'extra', videoId: 'aaaaaaaaaaa', name: '第十路' }
+  expect(() => encodeShareHash(config)).toThrow(/slot limit/)
+})
