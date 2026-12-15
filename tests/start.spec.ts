@@ -7,7 +7,8 @@ import type { Configuration } from '../src/store'
 declare global {
   interface Window {
     __streamGridFakePlayers?: Array<{
-      options: { playerVars: Record<string, number | string> }
+      options: { events: { onAutoplayBlocked(): void }; playerVars: Record<string, number | string> }
+      playVideo(): void
       muted: boolean
       volume: number
       destroyed: boolean
@@ -477,17 +478,7 @@ test('主副版面交換格位不重載播放器且音源跟隨原串流', async
     await expect(page.getByTestId('grid-slot-2')).toHaveAttribute('data-primary', 'true')
     await expect(page.getByRole('status').filter({ hasText: '目前聲音：串流 1' })).toBeVisible()
 
-    const dragHandle = page.getByTestId('grid-slot-1').getByRole('button', { name: '拖曳第 1 格' })
-    const dropTarget = page.getByTestId('grid-slot-2')
-    const sourceBox = await dragHandle.boundingBox()
-    const targetBox = await dropTarget.boundingBox()
-    expect(sourceBox).not.toBeNull()
-    expect(targetBox).not.toBeNull()
-    if (!sourceBox || !targetBox) throw new Error('Could not measure drag source or target')
-    await page.mouse.move(sourceBox.x + sourceBox.width / 2, sourceBox.y + sourceBox.height / 2)
-    await page.mouse.down()
-    await page.mouse.move(targetBox.x + targetBox.width / 2, targetBox.y + Math.min(targetBox.height / 2, 100), { steps: 12 })
-    await page.mouse.up()
+    await swapFirstTwo(page)
     await expect(page.getByTestId('grid-slot-2').getByLabel('名稱')).toHaveValue('串流 1')
     await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('串流 2')
     await expect(page.getByRole('status').filter({ hasText: '目前聲音：串流 1' })).toBeVisible()
@@ -2711,3 +2702,114 @@ test('JSON 匯入等待 Web Lock 逾時後不在背景晚寫入', async ({ page 
     await server.close()
   }
 })
+
+async function swapFirstTwo(page: Page) {
+  const dragHandle = page.getByTestId('grid-slot-1').getByRole('button', { name: '拖曳第 1 格' })
+  const dropTarget = page.getByTestId('grid-slot-2').getByRole('button', { name: '拖曳第 2 格' })
+  const sourceBox = await dragHandle.boundingBox()
+  const targetBox = await dropTarget.boundingBox()
+  expect(sourceBox).not.toBeNull()
+  expect(targetBox).not.toBeNull()
+  if (!sourceBox || !targetBox) throw new Error('Could not measure drag source or target')
+  await page.mouse.move(sourceBox.x + sourceBox.width / 2, sourceBox.y + sourceBox.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(targetBox.x + targetBox.width / 2, targetBox.y + Math.min(targetBox.height / 2, 100), { steps: 12 })
+  await page.mouse.up()
+}
+
+for (const count of [4, 6, 9]) {
+  test(`桌面整合 ${count} 格：逐格播放、換位、備份與分享`, async ({ page, browser }) => {
+    test.setTimeout(60000)
+    await page.setViewportSize({ width: 1800, height: 1400 })
+    await mockYouTubeIframeApi(page)
+    const base = '/StreamGrid/'
+    const server = await preview({ configFile: false, base, preview: { host: '127.0.0.1', port: 0 } })
+    try {
+      const url = new URL(base, server.resolvedUrls!.local[0]!).href
+      const external: string[] = []
+      page.on('request', request => {
+        if (new URL(request.url()).origin !== new URL(url).origin) external.push(request.url())
+      })
+      console.log(browser.version())
+      await page.goto(url)
+      await expect(page.getByTestId('consent-gate')).toBeVisible()
+      expect(external).toEqual([])
+      await acceptConsent(page)
+      if (count === 9) await page.getByLabel('版面模式').selectOption('auto')
+      else await page.getByLabel('欄').selectOption(String(count / 2))
+      const slot = (i: number) => page.getByTestId(`grid-slot-${i}`)
+      for (let i = 1; i <= count; i++) {
+        await slot(i).getByLabel('YouTube 網址').fill(`https://youtu.be/${String(i).padStart(11, '0')}`)
+        await slot(i).getByLabel('名稱').fill(`頻道 ${i}`)
+        await slot(i).getByRole('button', { name: '加入這格' }).click()
+        if (i === 7) await page.getByRole('button', { name: '關閉提醒' }).click()
+      }
+      const frames = page.getByTestId('fake-youtube-frame')
+      const idle = async () => {
+        await expect(frames).toHaveCount(count)
+        expect(await page.evaluate(() => window.__streamGridFakePlayers?.every(p =>
+          p.muted && p.playCalls === 0 && p.options.playerVars.autoplay === 0))).toBe(true)
+      }
+      await idle()
+      await page.evaluate(() => window.__streamGridFakePlayers![0]!.options.events.onAutoplayBlocked())
+      await expect(slot(1)).toContainText('瀏覽器阻止')
+      await expect(page.getByText(/瀏覽器阻止/)).toHaveCount(1)
+      for (let i = 0; i < count; i++) {
+        await page.evaluate(index => window.__streamGridFakePlayers![index]!.playVideo(), i)
+      }
+      await expect(slot(1)).not.toContainText('瀏覽器阻止')
+      const audible = () => page.evaluate(() => window.__streamGridFakePlayers?.flatMap((p, i) => p.muted ? [] : [i]))
+      await slot(1).getByRole('button', { name: '啟用第 1 格聲音' }).click()
+      await expect.poll(audible).toEqual([0])
+      await slot(2).getByRole('button', { name: '第 2 格全螢幕' }).click()
+      await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(true)
+      await expect.poll(audible).toEqual([1])
+      expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(p => p.pauseCalls)))
+        .toEqual(Array.from({ length: count }, (_, i) => i === 1 ? 0 : 1))
+      await page.evaluate(() => document.exitFullscreen())
+      await expect(page.getByTestId('fullscreen-notice')).toBeVisible()
+      await expect.poll(audible).toEqual([0])
+      await swapFirstTwo(page)
+      await expect(slot(2).getByLabel('名稱')).toHaveValue('頻道 1')
+      await expect.poll(audible).toEqual([0])
+      expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(p => !p.destroyed && p.playCalls === 1)))
+        .toEqual(Array(count).fill(true))
+
+      await expect.poll(() => page.evaluate(() => {
+        const data = JSON.parse(localStorage.getItem('streamgrid.configurations') ?? 'null')
+        return data?.configurations[0].slots[1]
+      })).toBe('stream-00000000001')
+      await page.reload()
+      await idle()
+      await expect(slot(2).getByLabel('名稱')).toHaveValue('頻道 1')
+      const download = page.waitForEvent('download', { timeout: 10000 })
+      await page.getByTestId('export-backup').click()
+      await page.getByTestId('backup-file-input').setInputFiles(await (await download).path())
+      await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
+      await expect(frames).toHaveCount(count)
+      await expect(slot(2).getByLabel('名稱')).toHaveValue('頻道 1')
+      await page.getByTestId('share-configuration').click()
+      await expect(page.getByTestId('share-link')).toBeVisible()
+      const link = await page.getByTestId('share-link').inputValue()
+      expect(link.startsWith(url + '#share/v1/')).toBe(true)
+      const saved = () => page.evaluate(() => localStorage.getItem('streamgrid.configurations'))
+      const before = await saved()
+      expect(before).toBeTruthy()
+      await page.goto('about:blank')
+      await page.goto(link)
+      await expect(page.getByTestId('configuration-select')).toHaveValue('__share__')
+      await page.reload()
+      await idle()
+      for (let i = 1; i <= count; i++) {
+        await expect(slot(i).getByLabel('名稱')).toHaveValue(`頻道 ${i <= 2 ? 3 - i : i}`)
+      }
+      await page.goto('about:blank')
+      await page.goto(url + '#share/v2/broken')
+      await expect(page.getByTestId('link-import-notice')).toContainText('分享連結無效')
+      expect(await saved()).toBe(before)
+      expect(external).toEqual([])
+    } finally {
+      await server.close()
+    }
+  })
+}
