@@ -126,7 +126,10 @@ function parseVersionedFragment(fragment: string): { version: string; payload: s
 }
 
 function snapshotFromConfiguration(config: Configuration): ShareSnapshot {
-  const slotCount = getGridSlotCount(config)
+  // Auto layout renders an extra input after the last stream.
+  const slotCount = getLayoutMode(config.layout) === 'auto'
+    ? Math.max(1, config.slots.length)
+    : getGridSlotCount(config)
   if (slotCount > MAX_SHARE_SLOTS) throw new Error('share snapshot exceeds slot limit')
 
   const slots = Array.from({ length: slotCount }, (_, slotIndex) => {
