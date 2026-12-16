@@ -600,9 +600,17 @@ function ConsentGate({
       <section className="consent-card" aria-labelledby="consent-title">
         <h2 id="consent-title">{t('consent.title')}</h2>
         <p className="consent-intro">{t('consent.intro')}</p>
-        <PolicyDocument />
+        <p className="consent-terms">
+          {t('consent.terms')}{' '}
+          <a href={t('policy.youtubeTerms')} target="_blank" rel="noreferrer">{t('policy.termsLink')}</a>
+          {t('consent.termsEnd')}
+        </p>
+        <details className="policy-entry">
+          <summary>{t('policy.entry')}</summary>
+          <PolicyDocument />
+        </details>
         <div className="consent-choice">
-          <p>{t('policy.choice')}</p>
+          <p>{t('consent.startNotice')}</p>
           <div className="consent-actions">
             <button type="button" className="consent-agree" onClick={() => onConsent('granted')}>
               {t('consent.agree')}

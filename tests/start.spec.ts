@@ -28,7 +28,7 @@ declare global {
 
 async function acceptConsent(page: Page, language: 'zh-Hant' | 'en' = 'zh-Hant') {
   await page.getByTestId('language-select').selectOption(language)
-  await page.getByRole('button', { name: language === 'en' ? 'Agree and continue' : '同意並繼續' }).click()
+  await page.getByRole('button', { name: language === 'en' ? 'Get started' : '開始使用' }).click()
   await expect(page.getByTestId('workspace')).toBeVisible()
 }
 
@@ -916,8 +916,8 @@ test('尚未同意時開啟分享入口也不送出 YouTube 請求', async ({ pa
     await expect(page.getByTestId('consent-gate')).toBeVisible()
     await expect(page.getByTestId('workspace')).toHaveCount(0)
     await page.getByTestId('language-select').selectOption('en')
-    await page.getByRole('button', { name: 'Decline' }).click()
-    await expect(page.getByTestId('consent-gate')).toContainText('You declined')
+    await page.getByRole('button', { name: 'Not now' }).click()
+    await expect(page.getByTestId('consent-gate')).toContainText('Players are off')
     await expect(page.getByTestId('workspace')).toHaveCount(0)
     expect(unexpected).toEqual([])
   } finally {
@@ -1083,14 +1083,25 @@ test('依瀏覽器偏好選擇首次使用語言', async ({ browser }) => {
   try {
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     for (const [locale, language, expectedCopy] of [
-      ['en-US', 'en', 'Before you start'],
-      ['zh-TW', 'zh-Hant', '首次使用告知'],
+      ['en-US', 'en', 'Watch multiple streams together'],
+      ['zh-TW', 'zh-Hant', '一個畫面，追多場直播'],
     ] as const) {
       const context = await browser.newContext({ locale })
       const page = await context.newPage()
       await page.goto(url)
       await expect(page.getByTestId('language-select')).toHaveValue(language)
       await expect(page.getByTestId('consent-gate')).toContainText(expectedCopy)
+      const notice = page.getByTestId('consent-gate')
+      const policy = notice.getByTestId('policy-document')
+      await expect(policy).toBeHidden()
+      await expect(notice.getByRole('link')).toHaveAttribute('href', 'https://www.youtube.com/t/terms')
+      await expect(notice.locator('.consent-choice')).toContainText(language === 'en' ? 'agree to the Privacy Policy' : '同意隱私政策')
+      await notice.locator('summary').click()
+      await expect(policy).toBeVisible()
+      await expect(policy.getByRole('link', { name: 'GitHub Issues' })).toBeVisible()
+      await notice.locator('summary').click()
+      expect(await page.evaluate(() => localStorage.getItem('streamgrid.consent'))).toBeNull()
+      await expect(page.getByTestId('workspace')).toHaveCount(0)
       await context.close()
     }
   } finally {
@@ -1114,8 +1125,8 @@ test('localStorage 讀取失敗時仍可顯示告知並在記憶體中同意', a
     await page.goto(url)
     await expect(page.getByTestId('consent-gate')).toBeVisible()
     await page.getByTestId('language-select').selectOption('en')
-    await expect(page.getByTestId('consent-gate')).toContainText('Before you start')
-    await page.getByRole('button', { name: 'Agree and continue' }).click()
+    await expect(page.getByTestId('consent-gate')).toContainText('Watch multiple streams together')
+    await page.getByRole('button', { name: 'Get started' }).click()
     await expect(page.getByTestId('workspace')).toBeVisible()
   } finally {
     await server.close()
@@ -1168,7 +1179,7 @@ test('同意與語言儲存失敗時仍可在本次工作階段使用', async ({
     await page.goto(url)
     await page.getByTestId('language-select').selectOption('en')
     await expect(page.locator('.storage-notice')).toContainText('could not be saved')
-    await page.getByRole('button', { name: 'Agree and continue' }).click()
+    await page.getByRole('button', { name: 'Get started' }).click()
     await expect(page.getByTestId('workspace')).toBeVisible()
     await expect(page.locator('.storage-notice')).toContainText('consent choice could not be saved')
   } finally {
