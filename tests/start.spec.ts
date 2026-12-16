@@ -316,6 +316,52 @@ test('逐格輸入網址、判重並在縮放時保留原位置', async ({ page 
   }
 })
 
+test('頁首收折串流欄位保留草稿，問號支援雙語與鍵盤關閉', async ({ page }) => {
+  const server = await preview({ configFile: false, base: '/', preview: { host: '127.0.0.1', port: 0 } })
+  try {
+    await page.goto(server.resolvedUrls!.local[0]!)
+    await acceptConsent(page)
+    const header = page.locator('header')
+    const edit = header.getByTestId('edit-mode-toggle')
+    const name = page.getByTestId('grid-slot-1').getByLabel('名稱')
+    await expect(header).toContainText('多場直播，一眼掌握')
+    await name.fill('草稿')
+    await edit.click()
+    await expect(page.locator('.slot-form:visible')).toHaveCount(0)
+    await expect(edit).toHaveAccessibleName('編輯串流網址與名稱')
+    await edit.click()
+    await expect(name).toHaveValue('草稿')
+    await expect(edit).toHaveAccessibleName('收起串流網址與名稱')
+    await edit.click()
+    await page.keyboard.press('A')
+    await expect(page.getByTestId('grid-slot-1').getByLabel('YouTube 網址')).toBeFocused()
+    const help = page.locator('#shortcut-help')
+    const toggle = header.getByRole('button', { name: '快捷鍵與使用說明' })
+    await expect(help).toBeHidden()
+    await header.getByTestId('settings-toggle').click()
+    await toggle.click()
+    await expect(help).toBeVisible()
+    await expect(help.locator('kbd')).toHaveCount(7)
+    await expect(help).toContainText('200 × 200 px')
+    await page.keyboard.press('Escape')
+    await expect(help).toBeHidden()
+    await expect(page.getByTestId('watch-toolbar')).toBeVisible()
+    await header.getByTestId('settings-toggle').click()
+    await toggle.click()
+    await page.locator('.brand-title').click()
+    await expect(help).toBeHidden()
+    await page.getByTestId('language-select').selectOption('en')
+    await page.setViewportSize({ width: 320, height: 480 })
+    await header.getByRole('button', { name: 'Shortcuts and tips' }).click()
+    await expect(help).toContainText('9 tiles')
+    for (const element of [header, help]) {
+      expect(await element.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+    }
+  } finally {
+    await server.close()
+  }
+})
+
 test('設定抽屜手動收折、快捷鍵與文字輸入邊界', async ({ page }) => {
   await mockYouTubeIframeApi(page)
   await mockFullscreen(page)
@@ -339,7 +385,7 @@ test('設定抽屜手動收折、快捷鍵與文字輸入邊界', async ({ page 
     await expect(toolbar).toContainText('配置')
     await expect(toolbar).toContainText('版面')
     await expect(toolbar).toContainText('音量')
-    await expect(toolbar).toContainText('編輯')
+    await expect(toolbar.getByTestId('edit-mode-toggle')).toHaveCount(0)
     await expect(toolbar).toContainText('分享')
     await expect(toolbar).toContainText('全螢幕')
     expect(await toolbar.locator('svg').count()).toBeGreaterThan(5)
@@ -352,7 +398,7 @@ test('設定抽屜手動收折、快捷鍵與文字輸入邊界', async ({ page 
     await secondSlot.getByRole('button', { name: '加入這格' }).click()
     await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(2)
 
-    await page.locator('.grid-hint').click()
+    await page.locator('.brand-title').click()
     await page.keyboard.press('1')
     await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([false, true])
     await expect(firstSlot).toHaveClass(/stream-slot-audio-active/)
@@ -386,11 +432,11 @@ test('設定抽屜手動收折、快捷鍵與文字輸入邊界', async ({ page 
     })
     await page.keyboard.press('F')
     await expect.poll(() => page.evaluate(() => document.fullscreenElement)).toBeNull()
-    await page.locator('.grid-hint').click()
+    await page.locator('.brand-title').click()
     await page.keyboard.press('A')
     await expect.poll(() => page.evaluate(() => document.activeElement?.getAttribute('data-input-kind') ?? null)).toBe('url')
 
-    await page.locator('.grid-hint').click()
+    await page.locator('.brand-title').click()
     await page.keyboard.press('H')
     await expect(toolbar).toBeHidden()
     await page.keyboard.press('H')
@@ -514,7 +560,7 @@ test('主副版面交換格位不重載播放器且音源跟隨原串流', async
     await expect(page.getByRole('region', { name: '待恢復串流' })).toContainText('串流 5')
     await page.getByLabel('欄').selectOption('3')
     await expect(page.getByRole('region', { name: '待恢復串流' })).toHaveCount(0)
-    await expect(page.getByLabel('名稱')).toHaveCount(6)
+    await expect(page.getByTestId('stream-grid').getByRole('textbox', { name: '名稱', exact: true })).toHaveCount(6)
     await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.filter(player => !player.destroyed).length ?? 0)).toBe(6)
   } finally {
     await server.close()

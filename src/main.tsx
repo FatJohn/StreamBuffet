@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client'
 import { closestCenter, DndContext, pointerWithin, useDraggable, useDroppable, type CollisionDetection, type DragEndEvent } from '@dnd-kit/core'
 import {
+  CircleHelp,
   Crown,
   Download,
   GripVertical,
@@ -510,6 +511,39 @@ function PolicyDocument() {
   )
 }
 
+function ShortcutHelp() {
+  const { t } = useTranslation()
+  const shortcuts = [
+    ['1–9', t('workspace.shortcutAudio')],
+    ['M', t('workspace.shortcutMute')],
+    ['F', t('workspace.shortcutGrid')],
+    ['Shift + 1–9', t('workspace.shortcutTile')],
+    ['A', t('workspace.shortcutAdd')],
+    ['H', t('workspace.shortcutSettings')],
+    ['Esc', t('workspace.shortcutExit')],
+  ]
+
+  return (
+    <>
+      <button type="button" className="toolbar-action help-toggle" popoverTarget="shortcut-help"
+        aria-label={t('workspace.help')} title={t('workspace.help')}>
+        <CircleHelp aria-hidden size={19} />
+      </button>
+      <section id="shortcut-help" popover="auto" aria-labelledby="help-title">
+        <h2 id="help-title">{t('workspace.help')}</h2>
+        <dl>
+          {shortcuts.map(([keys, action]) => (
+            <div key={keys}><dt><kbd>{keys}</kbd></dt><dd>{action}</dd></div>
+          ))}
+        </dl>
+        <h3>{t('workspace.limits')}</h3>
+        <p>{t('workspace.gridLimits')}</p>
+        <p>{t('workspace.audioHint')}</p>
+      </section>
+    </>
+  )
+}
+
 function AppHeader({
   configurationMutationBusy,
   children,
@@ -870,6 +904,7 @@ function Workspace({
   const [toolbarVisible, setToolbarVisible] = useState(false)
   const settingsButton = useRef<HTMLButtonElement>(null)
   const [editMode, setEditMode] = useState(true)
+  const editLabel = editMode ? t('workspace.hideEditing') : t('workspace.showEditing')
   const [importNotice, setImportNotice] = useState<string | null>(() => (
     initialShareInputInvalid ? t('workspace.shareInvalid') : null
   ))
@@ -1649,6 +1684,7 @@ function Workspace({
 
   useEffect(() => {
     function handleKeyDown(event: globalThis.KeyboardEvent): void {
+      if (event.key === 'Escape' && document.querySelector('#shortcut-help:popover-open')) return
       if (event.key === 'Escape' && toolbarVisible && !document.fullscreenElement) {
         event.preventDefault()
         toggleToolbar()
@@ -1702,7 +1738,7 @@ function Workspace({
           if (slotIndex === null) {
             setImportNotice(t('workspace.noEmptySlot'))
           } else {
-            urlInputRefs.current[slotIndex]?.focus()
+            focusSlotUrl(slotIndex)
           }
           return
         }
@@ -1721,6 +1757,11 @@ function Workspace({
 
   function draftFor(slotIndex: number): Draft {
     return drafts[slotIndex] ?? createDraft(config, slotIndex)
+  }
+
+  function focusSlotUrl(slotIndex: number) {
+    setEditMode(true)
+    requestAnimationFrame(() => urlInputRefs.current[slotIndex]?.focus())
   }
 
   function firstAvailableSlot(preferredSlot: number | null = null): number | null {
@@ -1759,7 +1800,7 @@ function Workspace({
       return next
     })
     setImportNotice(null)
-    urlInputRefs.current[slotIndex]?.focus()
+    focusSlotUrl(slotIndex)
   }
 
   function handlePaste(event: ClipboardEvent<HTMLDivElement>): void {
@@ -1983,6 +2024,13 @@ function Workspace({
         {playback.playing.size ? <Pause aria-hidden size={16} /> : <Play aria-hidden size={16} />}
         <span>{t(playback.playing.size ? 'workspace.pauseAll' : 'workspace.playAll')}</span>
       </button>
+      <button type="button" className="toolbar-action edit-toggle" data-testid="edit-mode-toggle"
+        aria-expanded={editMode} aria-label={editLabel} title={editLabel}
+        onClick={() => setEditMode(value => !value)}>
+        <Pencil aria-hidden size={16} />
+        <span>{editLabel}</span>
+      </button>
+      <ShortcutHelp />
       <button ref={settingsButton} type="button" className="toolbar-action settings-toggle"
         data-testid="settings-toggle" aria-controls="settings" aria-expanded={toolbarVisible}
         aria-label={t('workspace.settings')} title={t('workspace.settings')} onClick={toggleToolbar}>
@@ -2149,19 +2197,6 @@ function Workspace({
           </span>
         </div>
 
-        <div className="toolbar-section toolbar-section-edit" aria-label={t('workspace.toolbarEdit')}>
-          <button
-            type="button"
-            className="toolbar-action"
-            data-testid="edit-mode-toggle"
-            aria-pressed={editMode}
-            onClick={() => setEditMode(value => !value)}
-          >
-            <Pencil aria-hidden="true" size={15} strokeWidth={1.8} />
-            <span>{editMode ? t('workspace.hideEditing') : t('workspace.showEditing')}</span>
-          </button>
-        </div>
-
         <div className="toolbar-section toolbar-section-share" aria-label={t('workspace.toolbarShare')}>
           <button type="button" className="toolbar-action" data-testid="share-configuration" onClick={() => { void createShareLink() }}>
             <Share2 aria-hidden="true" size={15} strokeWidth={1.8} />
@@ -2212,7 +2247,6 @@ function Workspace({
         </div>
       )}
 
-      <p className="grid-hint" role="status">{t('workspace.gridHint')}</p>
 
       <DndContext collisionDetection={collisionDetectionStrategy} onDragEnd={handleDragEnd}>
         <div

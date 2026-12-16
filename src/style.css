@@ -77,13 +77,13 @@ select:focus-visible {
 .brand-subtitle,
 .layout-summary,
 .toolbar-status,
-.grid-hint,
 .overflow-panel p {
   color: #a1a1aa;
   font-size: 0.875rem;
 }
 
 .brand-subtitle {
+  white-space: nowrap;
   margin: 0.25rem 0 0 1.8rem;
 }
 
@@ -342,7 +342,6 @@ footer {
 .toolbar input, .toolbar select, .toolbar label { min-width: 0; }
 .toolbar select { width: 100%; }
 .toolbar .toolbar-status { white-space: normal; font-size: 0.75rem; }
-.toolbar .toolbar-section-edit { padding-top: 0; border: 0; }
 
 .toolbar-section-title {
   display: flex;
@@ -526,9 +525,48 @@ footer {
   color: inherit;
 }
 
-.grid-hint {
-  margin: 0;
+.header-actions .help-toggle { width: 2.25rem; padding: 0; }
+.header-actions .toolbar-action { flex-shrink: 0; }
+.edit-toggle[aria-expanded="true"], .header-actions:has(:popover-open) .help-toggle {
+  color: #5eead4;
+  border-color: #28736b;
+  background: #112c2b;
 }
+
+#shortcut-help {
+  position: fixed;
+  inset: 4.4rem 1rem auto auto;
+  margin: 0;
+  width: min(21rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 5.4rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1rem 1.15rem;
+  background: rgb(18 20 23 / 92%);
+  backdrop-filter: blur(14px);
+  color: #f4f4f5;
+  border: 1px solid #ffffff29;
+  border-radius: 0.8rem;
+  box-shadow: 0 14px 44px #0009;
+  font-size: 0.85rem;
+}
+#shortcut-help h2 { margin: 0; font-size: 1rem; }
+#shortcut-help dl { display: grid; gap: 0.5rem; margin: 1rem 0; }
+#shortcut-help dl div { display: flex; gap: 0.5rem; align-items: center; justify-content: space-between; }
+#shortcut-help dt { order: 1; white-space: nowrap; }
+#shortcut-help dd { margin: 0; }
+#shortcut-help kbd {
+  display: inline-block;
+  min-width: 1.65rem;
+  padding: 0.15rem 0.42rem;
+  border: 1px solid #ffffff30;
+  border-radius: 0.3rem;
+  text-align: center;
+  background: #ffffff0d;
+  color: #99f6e4;
+}
+#shortcut-help h3 { margin: 0; padding-top: 0.85rem; border-top: 1px solid #ffffff24; font-size: 0.85rem; }
+#shortcut-help p { margin: 0.45rem 0 0; color: #d4d4d8; line-height: 1.55; }
 
 .grid-viewport {
   min-width: 0;
@@ -764,7 +802,7 @@ footer {
   background: #18181b;
 }
 
-.slot-form {
+.slot-form:not([hidden]) {
   display: grid;
   gap: 0.55rem;
   margin-top: 1rem;
@@ -852,6 +890,11 @@ footer {
   font-size: 0.85rem;
 }
 
+@media (max-width: 800px) {
+  .edit-toggle span { display: none; }
+  .header-actions .edit-toggle { padding: 0; width: 2.25rem; }
+}
+
 @media (max-width: 640px) {
   .app-header { gap: 0.3rem; padding-inline: 0.6rem; }
   .brand-title { font-size: 1rem; gap: 0.3rem; }
@@ -882,4 +925,8 @@ footer {
 
 @media (max-width: 980px) {
   .app-header .layout-summary, .brand-subtitle, .language-control span { display: none; }
+}
+
+@media (max-width: 395px) {
+  .app-header:has(.edit-toggle) .brand-title { font-size: 0; gap: 0; }
 }
