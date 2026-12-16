@@ -203,7 +203,9 @@ for (const base of ['/', '/StreamGrid/']) {
       await page.goto(url)
       await acceptConsent(page)
       await expect(page.getByRole('heading', { name: 'StreamGrid' })).toBeVisible()
-      await expect(page.getByRole('main')).toHaveCSS('display', 'grid')
+      await expect(page.getByTestId('stream-grid')).toHaveCSS('display', 'grid')
+      await expect(page.locator('header [data-testid=settings-toggle]')).toHaveAttribute('aria-expanded', 'false')
+      await expect(page.locator('footer summary')).toBeVisible()
 
       await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', './favicon.svg')
       await expect(page.locator('link[rel="manifest"]')).toHaveAttribute('href', './manifest.webmanifest')
@@ -290,13 +292,17 @@ test('逐格輸入網址、判重並在縮放時保留原位置', async ({ page 
     await expect(secondSlot).toContainText('請輸入有效的 YouTube')
     await expect(firstSlot.getByLabel('名稱')).toHaveValue('第一格')
 
+    await page.getByTestId('settings-toggle').click()
     await page.getByLabel('欄').selectOption('3')
+    await page.getByRole('button', { name: '關閉設定' }).click()
+    await expect(page.getByTestId('watch-toolbar')).toBeHidden()
     for (const [index, name] of [[1, '第二格'], [2, '第三格'], [3, '第四格'], [4, '第五格'], [5, '第六格']] as const) {
       const slot = page.getByTestId(`grid-slot-${index + 1}`)
       await slot.getByLabel('YouTube 網址').fill(`https://www.youtube.com/live/${String(index).padStart(11, '0')}`)
       await slot.getByLabel('名稱').fill(name)
       await slot.getByRole('button', { name: '加入這格' }).click()
     }
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByText('已加入 6 路')).toBeVisible()
 
     await page.getByLabel('欄').selectOption('2')
@@ -310,7 +316,7 @@ test('逐格輸入網址、判重並在縮放時保留原位置', async ({ page 
   }
 })
 
-test('觀看工具列閒置、快捷鍵與文字輸入邊界', async ({ page }) => {
+test('設定抽屜手動收折、快捷鍵與文字輸入邊界', async ({ page }) => {
   await mockYouTubeIframeApi(page)
   await mockFullscreen(page)
   const server = await preview({
@@ -328,9 +334,10 @@ test('觀看工具列閒置、快捷鍵與文字輸入邊界', async ({ page }) 
     await acceptConsent(page)
 
     const toolbar = page.getByTestId('watch-toolbar')
+    await expect(toolbar).toBeHidden()
+    await page.getByTestId('settings-toggle').click()
     await expect(toolbar).toContainText('配置')
     await expect(toolbar).toContainText('版面')
-    await expect(toolbar).toContainText('播放')
     await expect(toolbar).toContainText('音量')
     await expect(toolbar).toContainText('編輯')
     await expect(toolbar).toContainText('分享')
@@ -385,14 +392,16 @@ test('觀看工具列閒置、快捷鍵與文字輸入邊界', async ({ page }) 
 
     await page.locator('.grid-hint').click()
     await page.keyboard.press('H')
-    await expect(toolbar).toHaveClass(/toolbar-hidden/)
+    await expect(toolbar).toBeHidden()
     await page.keyboard.press('H')
-    await expect(toolbar).not.toHaveClass(/toolbar-hidden/)
+    await expect(toolbar).not.toBeHidden()
     await page.mouse.move(24, 24)
     await page.waitForTimeout(3150)
-    await expect(toolbar).toHaveClass(/toolbar-hidden/)
+    await expect(toolbar).toBeVisible()
+    await page.keyboard.press('Escape')
     await page.mouse.move(120, 120)
-    await expect(toolbar).not.toHaveClass(/toolbar-hidden/)
+    await expect(toolbar).toBeHidden()
+    await expect(page.getByTestId('settings-toggle')).toBeFocused()
   } finally {
     await server.close()
   }
@@ -425,6 +434,7 @@ test('貼上與拖入連結填入指定或第一空格，滿格不覆寫', async
 
     await firstSlot.getByRole('button', { name: '加入這格' }).click()
     await secondSlot.getByRole('button', { name: '加入這格' }).click()
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByText('已加入 2 路')).toBeVisible()
 
     await dispatchPaste(page, '.grid-viewport', 'https://example.com/not-youtube')
@@ -470,6 +480,7 @@ test('主副版面交換格位不重載播放器且音源跟隨原串流', async
     }
     await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(4)
 
+    await page.getByTestId('settings-toggle').click()
     await page.getByLabel('主副版面').selectOption('one-plus-three')
     await expect(page.getByTestId('stream-grid')).toHaveClass(/stream-grid-one-plus-three/)
     await page.getByTestId('grid-slot-1').getByRole('button', { name: '啟用第 1 格聲音' }).click()
@@ -525,6 +536,7 @@ test('自動排列加入第七路時只顯示一次效能提醒', async ({ page 
     })
     await page.goto(url)
     await acceptConsent(page)
+    await page.getByTestId('settings-toggle').click()
     await page.getByLabel('版面模式').selectOption('auto')
 
     for (let index = 0; index < 7; index += 1) {
@@ -598,7 +610,7 @@ test('播放器以穩定串流識別管理，替換與移除只處理對應實�
   }
 })
 
-test('工具列全部暫停、全域音量與逐格唯一音源控制不會批次播放', async ({ page }) => {
+test('頁首播放與暫停只在點擊後執行，保留全域音量及唯一音源', async ({ page }) => {
   await mockYouTubeIframeApi(page)
   const server = await preview({
     configFile: false,
@@ -621,16 +633,14 @@ test('工具列全部暫停、全域音量與逐格唯一音源控制不會批�
     await secondSlot.getByLabel('YouTube 網址').fill('https://youtu.be/aaaaaaaaaaa')
     await secondSlot.getByRole('button', { name: '加入這格' }).click()
     await expect.poll(() => page.evaluate(() => window.__streamGridFakePlayers?.length ?? 0)).toBe(2)
-    await expect(page.getByRole('button', { name: '全部播放' })).toHaveCount(0)
-
-    await page.evaluate(() => {
-      const players = window.__streamGridFakePlayers as unknown as Array<{ playVideo(): void }>
-      players[0]!.playVideo()
-      players[1]!.playVideo()
-    })
+    const playAll = page.locator('header').getByRole('button', { name: '全部播放' })
+    const calls = () => page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.playCalls))
+    expect(await calls()).toEqual([0, 0])
+    await playAll.click()
     await expect(firstSlot).toContainText('播放中')
     await expect(secondSlot).toContainText('播放中')
 
+    await page.getByTestId('settings-toggle').click()
     await page.getByLabel('全域音量').fill('37')
     await expect(page.getByLabel('全域音量')).toHaveValue('37')
     expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.volume))).toEqual([37, 37])
@@ -664,6 +674,10 @@ test('工具列全部暫停、全域音量與逐格唯一音源控制不會批�
     await expect(firstSlot).toContainText('已暫停')
     await expect(secondSlot).toContainText('已暫停')
     expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.pauseCalls))).toEqual([1, 1])
+    await expect(playAll).toBeEnabled()
+    await playAll.click()
+    await expect.poll(calls).toEqual([2, 2])
+    await expect(pauseAll).toBeEnabled()
   } finally {
     await server.close()
   }
@@ -701,6 +715,7 @@ test('整面與單格全螢幕保留播放器、音源並提示逐格手動恢�
     await firstSlot.getByRole('button', { name: '啟用第 1 格聲音' }).click()
     expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.muted))).toEqual([false, true])
 
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('fullscreen-grid').click()
     await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe('grid-viewport')
     expect(await page.evaluate(() => window.__streamGridFakePlayers?.map(player => player.pauseCalls))).toEqual([0, 0])
@@ -898,6 +913,7 @@ test('分享連結使用獨立暫存工作區，編輯重整保留且另存不�
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     await page.goto(new URL(shareHash, url).href)
     await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('__share__')
     await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('分享第一路')
     await expect(page.getByTestId('grid-slot-2').getByLabel('名稱')).toHaveValue('')
@@ -906,6 +922,7 @@ test('分享連結使用獨立暫存工作區，編輯重整保留且另存不�
     await page.getByTestId('grid-slot-1').getByLabel('名稱').fill('改過的分享路')
     await page.getByTestId('grid-slot-1').getByRole('button', { name: '更新這格' }).click()
     await page.reload()
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('__share__')
     await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('改過的分享路')
     expect(await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))).toBe(beforeLocalStorage)
@@ -926,6 +943,7 @@ test('分享連結使用獨立暫存工作區，編輯重整保留且另存不�
     expect(Object.values(stored.configurations?.[0]?.streams ?? {})[0]?.name).toBe('球賽原件')
 
     await page.reload()
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
     await page.getByTestId('share-configuration').click()
     await expect(page.getByTestId('share-link')).toHaveValue(/#share\/v1\//)
@@ -956,6 +974,7 @@ test('其他 browser context 可由分享 hash 重建，且不讀取本機配置
     await page.goto(new URL(shareHash, url).href)
 
     await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('__share__')
     await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('分享第一路')
     await expect(page.getByTestId('grid-slot-3').getByLabel('名稱')).toHaveValue('分享第二路')
@@ -1000,6 +1019,7 @@ test('無效分享輸入只提示，不改既有本機配置', async ({ page }) 
     await expect(page.getByTestId('workspace')).toBeVisible()
     const before = await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))
     await expect(page.getByTestId('link-import-notice')).toContainText('分享連結無效')
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('default')
     await expect(page.getByTestId('grid-slot-1').getByLabel('名稱')).toHaveValue('球賽原件')
     expect(await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))).toBe(before)
@@ -1067,16 +1087,19 @@ test('語言偏好可保留，且同意後可重新查閱兩語政策', async ({
     await page.goto(url)
     await acceptConsent(page, 'en')
     await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByLabel('Layout mode')).toBeVisible()
 
     await page.getByTestId('policy-entry').locator('summary').click()
     await expect(page.getByTestId('policy-entry')).toContainText('Privacy Policy')
-    await expect(page.getByTestId('policy-entry')).toContainText('Public contact details are still required before publication.')
+    await expect(page.getByTestId('policy-entry')).toContainText('Posts are public.')
+    await expect(page.getByRole('link', { name: 'GitHub Issues' })).toHaveAttribute('href', 'https://github.com/FatJohn/StreamGrid/issues')
 
     await page.reload()
     await expect(page.getByTestId('consent-gate')).toHaveCount(0)
     await expect(page.getByTestId('language-select')).toHaveValue('en')
     await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByLabel('Layout mode')).toBeVisible()
   } finally {
     await server.close()
@@ -1134,6 +1157,7 @@ test('配置可新增、改名、複製、切換、刪除並在重開後還原',
     await firstSlot.getByLabel('YouTube 網址').fill('https://youtu.be/dQw4w9WgXcQ')
     await firstSlot.getByLabel('名稱').fill('原件串流')
     await firstSlot.getByRole('button', { name: '加入這格' }).click()
+    await page.getByTestId('settings-toggle').click()
     await page.getByLabel('主副版面').selectOption('one-plus-three')
     await firstSlot.getByRole('button', { name: '設為第 1 格主格' }).click()
 
@@ -1179,6 +1203,7 @@ test('配置可新增、改名、複製、切換、刪除並在重開後還原',
 
     await page.reload()
     await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('default')
     await expect(page.getByTestId('configuration-name')).toHaveValue('主配置')
     await expect(page.getByTestId('stream-grid')).toHaveClass(/stream-grid-one-plus-three/)
@@ -1204,6 +1229,7 @@ test('單獨切換版面後重開仍還原版面', async ({ page }) => {
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     await page.goto(url)
     await acceptConsent(page)
+    await page.getByTestId('settings-toggle').click()
     await page.getByLabel('主副版面').selectOption('one-plus-three')
     await expect(page.getByTestId('stream-grid')).toHaveClass(/stream-grid-one-plus-three/)
     await expect.poll(() => page.evaluate(() => {
@@ -1239,6 +1265,7 @@ test('配置切換無法退出全螢幕時保留狀態並顯示提示', async ({
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     await page.goto(url)
     await acceptConsent(page)
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('fullscreen-grid').click()
     await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe('grid-viewport')
 
@@ -1267,9 +1294,11 @@ test('舊分頁自動保存時不覆寫另一分頁的新配置', async ({ brows
     await secondPage.goto(url)
     await expect(secondPage.getByTestId('workspace')).toBeVisible()
 
+    await firstPage.getByTestId('settings-toggle').click()
     await firstPage.getByTestId('new-configuration').click()
     await expect(firstPage.getByTestId('configuration-select')).toHaveValue('configuration-1')
 
+    await secondPage.getByTestId('settings-toggle').click()
     await secondPage.getByTestId('configuration-name').fill('舊分頁改名')
     await secondPage.getByTestId('rename-configuration').click()
     await expect(secondPage.locator('.storage-notice')).toContainText('其他分頁更新')
@@ -1300,6 +1329,8 @@ test('同時自動保存時一方衝突且不靜默覆寫', async ({ browser }) 
     await secondPage.goto(url)
     await expect(secondPage.getByTestId('workspace')).toBeVisible()
 
+    await firstPage.getByTestId('settings-toggle').click()
+    await secondPage.getByTestId('settings-toggle').click()
     await Promise.all([
       firstPage.getByTestId('configuration-name').fill('第一分頁改名'),
       secondPage.getByTestId('configuration-name').fill('第二分頁改名'),
@@ -1360,6 +1391,7 @@ test('同分頁等待保存時不遺失下一筆配置變更', async ({ page }) 
     await firstSlot.getByRole('button', { name: '加入這格' }).click()
     await expect.poll(() => page.evaluate(() => Boolean(window.__configurationLockEntered))).toBe(true)
 
+    await page.getByTestId('settings-toggle').click()
     await page.getByLabel('主副版面').selectOption('one-plus-three')
     await page.evaluate(() => window.__releaseConfigurationLock?.())
     await expect(page.getByTestId('stream-grid')).toHaveClass(/stream-grid-one-plus-three/)
@@ -1410,6 +1442,7 @@ test('配置切換等待保存時保留同期配置編輯', async ({ page }) => 
       return JSON.parse(raw).configurations[0].streams['stream-dQw4w9WgXcQ'].name as string
     })).toBe('原始')
 
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('new-configuration').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
     await page.getByTestId('configuration-select').selectOption('default')
@@ -1462,6 +1495,7 @@ test('工作區載入後切換語言仍可保存下一筆配置變更', async ({
 
     await page.getByTestId('language-select').selectOption('en')
     await expect(page.getByTestId('language-select')).toHaveValue('en')
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('configuration-name').fill('After language')
     await page.getByTestId('rename-configuration').click()
     await expect.poll(() => page.evaluate(() => {
@@ -1563,6 +1597,7 @@ test('舊分頁切換語言後匯入不覆寫另一分頁的新配置', async ({
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     await firstPage.goto(url)
     await expect(firstPage.getByTestId('workspace')).toBeVisible()
+    await firstPage.getByTestId('settings-toggle').click()
     await firstPage.getByTestId('new-configuration').click()
     await expect(firstPage.getByTestId('configuration-select')).toHaveValue('configuration-1')
     await expect.poll(() => firstPage.evaluate(() => {
@@ -1572,6 +1607,7 @@ test('舊分頁切換語言後匯入不覆寫另一分頁的新配置', async ({
 
     await secondPage.goto(url)
     await expect(secondPage.getByTestId('workspace')).toBeVisible()
+    await secondPage.getByTestId('settings-toggle').click()
     await secondPage.getByTestId('new-configuration').click()
     await expect(secondPage.getByTestId('configuration-select')).toHaveValue('configuration-2')
     await expect.poll(() => secondPage.evaluate(() => {
@@ -1650,6 +1686,7 @@ test('配置刪除等待保存時不讓同期編輯復活已刪配置', async ({
     await page.goto(url)
     await expect(page.getByTestId('workspace')).toBeVisible()
 
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('new-configuration').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
     await page.getByTestId('configuration-name').fill('待刪配置')
@@ -1695,6 +1732,7 @@ test('配置刪除僅記憶體生效後恢復儲存仍維持有效 activeId', as
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     await page.goto(url)
     await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('new-configuration').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
     await expect.poll(() => page.evaluate(() => {
@@ -1757,6 +1795,7 @@ test('未持久化刪除後匯入相同 ID 會保留 tombstone 邊界', async ({
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     await page.goto(url)
     await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('new-configuration').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
 
@@ -1847,6 +1886,7 @@ test('配置讀取失敗時不覆寫既有儲存', async ({ page }) => {
       }
     })
 
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('new-configuration').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
     await expect(page.locator('.storage-notice')).toContainText('could not be saved')
@@ -1878,6 +1918,7 @@ test('配置儲存失敗時仍可在記憶體新增配置並顯示提示', async
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     await page.goto(url)
     await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('new-configuration').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
     await expect(page.locator('.storage-notice')).toContainText('could not be saved')
@@ -1898,6 +1939,7 @@ test('JSON 備份可匯出、合併匯入並拒絕無效檔案', async ({ page }
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     await page.goto(url)
     await acceptConsent(page)
+    await page.getByTestId('settings-toggle').click()
     await page.getByLabel('欄').selectOption('3')
 
     for (const [index, videoId] of [
@@ -2083,6 +2125,7 @@ test('JSON 匯入等待保存時不覆寫同期配置編輯', async ({ page }) =
       return JSON.parse(raw).configurations[0].streams['stream-dQw4w9WgXcQ'].name as string
     })).toBe('原始')
 
+    await page.getByTestId('settings-toggle').click()
     await page.getByLabel('全域音量').fill('42')
     const downloadPromise = page.waitForEvent('download')
     await page.getByTestId('export-backup').click()
@@ -2124,6 +2167,7 @@ test('JSON 匯入等待保存時不覆寫同期配置編輯', async ({ page }) =
     ) as { configurations?: Array<{ streams: Record<string, { name?: string }> }> })
     expect(stored.configurations?.[0]?.streams['stream-dQw4w9WgXcQ']?.name).toBe('同期編輯')
     await page.reload()
+    await page.getByTestId('settings-toggle').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
   } finally {
     await server.close()
@@ -2184,6 +2228,7 @@ test('JSON 匯入等待退出全螢幕時保留同期配置編輯', async ({ pag
       return JSON.parse(raw).configurations[0].streams['stream-dQw4w9WgXcQ'].name as string
     })).toBe('原始')
 
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('fullscreen-grid').click()
     await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe('grid-viewport')
     await page.getByTestId('backup-file-input').setInputFiles({
@@ -2269,6 +2314,7 @@ test('JSON 匯入儲存失敗時明確顯示僅記憶體匯入', async ({ page }
         originalSetItem.call(this, key, value)
       }
     })
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('backup-file-input').setInputFiles({
       name: 'valid.json',
       mimeType: 'application/json',
@@ -2334,6 +2380,7 @@ test('JSON 匯入僅記憶體生效後，後續保存會補回偏好', async ({ 
         originalSetItem.call(this, key, value)
       }
     })
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('backup-file-input').setInputFiles({
       name: 'preferences-recovery.json',
       mimeType: 'application/json',
@@ -2373,7 +2420,10 @@ test('JSON 匯入僅記憶體生效後，後續保存會補回偏好', async ({ 
 })
 
 test('JSON 匯入記憶體生效後不覆寫後來的語言偏好', async ({ page }) => {
+  await mockYouTubeIframeApi(page)
   await page.addInitScript(() => {
+    // A child iframe must not reset the language after the simulated external edit.
+    if (window !== window.top) return
     localStorage.setItem('streamgrid.consent', 'granted')
     localStorage.setItem('streamgrid.language', 'en')
   })
@@ -2395,6 +2445,7 @@ test('JSON 匯入記憶體生效後不覆寫後來的語言偏好', async ({ pag
         originalSetItem.call(this, key, value)
       }
     })
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('backup-file-input').setInputFiles({
       name: 'language-recovery.json',
       mimeType: 'application/json',
@@ -2482,6 +2533,7 @@ test('JSON 匯入儲存失敗後仍保留等待中的同期配置編輯', async 
       }
     })
     await page.evaluate(() => { window.__holdNextConfigurationLock = true })
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('backup-file-input').setInputFiles({
       name: 'memory-only-race.json',
       mimeType: 'application/json',
@@ -2556,6 +2608,7 @@ test('JSON 匯入等待 Web Lock 時不覆寫後來的偏好', async ({ page }) 
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     await page.goto(url)
     await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('settings-toggle').click()
     await page.getByLabel('全域音量').fill('25')
     await expect.poll(() => page.evaluate(() => {
       const stored = JSON.parse(localStorage.getItem('streamgrid.preferences') ?? '{}') as { volume?: number }
@@ -2613,6 +2666,7 @@ test('一般配置 partial rollback 時顯示儲存狀態不確定', async ({ pa
     const url = new URL('/', server.resolvedUrls!.local[0]!).href
     await page.goto(url)
     await expect(page.getByTestId('workspace')).toBeVisible()
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('new-configuration').click()
     await expect(page.getByTestId('configuration-select')).toHaveValue('configuration-1')
     const previous = await page.evaluate(() => localStorage.getItem('streamgrid.configurations'))
@@ -2673,6 +2727,7 @@ test('JSON 匯入等待 Web Lock 逾時後不在背景晚寫入', async ({ page 
     await expect(page.getByTestId('workspace')).toBeVisible()
 
     await page.evaluate(() => { window.__holdNextConfigurationLock = true })
+    await page.getByTestId('settings-toggle').click()
     await page.getByTestId('backup-file-input').setInputFiles({
       name: 'lock-timeout.json',
       mimeType: 'application/json',
@@ -2736,6 +2791,7 @@ for (const count of [4, 6, 9]) {
       await expect(page.getByTestId('consent-gate')).toBeVisible()
       expect(external).toEqual([])
       await acceptConsent(page)
+      await page.getByTestId('settings-toggle').click()
       if (count === 9) await page.getByLabel('版面模式').selectOption('auto')
       else await page.getByLabel('欄').selectOption(String(count / 2))
       const slot = (i: number) => page.getByTestId(`grid-slot-${i}`)
@@ -2795,6 +2851,7 @@ for (const count of [4, 6, 9]) {
       await expect(frames.last()).toHaveAttribute('data-parent-hash', '')
       await expect(slot(2).getByLabel('名稱')).toHaveValue('頻道 1')
       const download = page.waitForEvent('download', { timeout: 10000 })
+      await page.getByTestId('settings-toggle').click()
       await page.getByTestId('export-backup').click()
       await page.getByTestId('backup-file-input').setInputFiles(await (await download).path())
       await expect(page.getByTestId('configuration-select')).toHaveValue('default-imported')
@@ -2809,6 +2866,7 @@ for (const count of [4, 6, 9]) {
       expect(before).toBeTruthy()
       await page.goto('about:blank')
       await page.goto(link)
+      await page.getByTestId('settings-toggle').click()
       await expect(page.getByTestId('configuration-select')).toHaveValue('__share__')
       await expect(frames).toHaveCount(count)
       await expect(frames.first()).toHaveAttribute('data-parent-hash', '')

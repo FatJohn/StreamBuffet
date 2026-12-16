@@ -8,6 +8,9 @@ import {
   Maximize,
   Maximize2,
   Pause,
+  Play,
+  Settings,
+  X,
   Pencil,
   Plus,
   Settings2,
@@ -493,7 +496,10 @@ function PolicyDocument() {
         <h3>{t('policy.p5Label')}</h3>
         <p>{t('policy.p5')}</p>
         <h3>{t('policy.p6Label')}</h3>
-        <p>{t('policy.p6')}</p>
+        <p>
+          {t('policy.p6')}{' '}
+          <a href="https://github.com/FatJohn/StreamGrid/issues" target="_blank" rel="noreferrer">GitHub Issues</a>
+        </p>
       </section>
 
       <section>
@@ -506,11 +512,11 @@ function PolicyDocument() {
 
 function AppHeader({
   configurationMutationBusy,
-  showPolicy,
+  children,
   onStorageFailure,
 }: {
   configurationMutationBusy: boolean
-  showPolicy: boolean
+  children?: ReactNode
   onStorageFailure: (notice: StorageNotice) => void
 }) {
   const { t } = useTranslation()
@@ -529,7 +535,7 @@ function AppHeader({
         <p className="brand-subtitle">{t('brand.subtitle')}</p>
       </div>
       <div className="header-actions">
-        {showPolicy && (
+        {children && (
           <span className="layout-summary">
             {t('workspace.layoutSummary', {
               name: configurationLabel(config, t),
@@ -540,12 +546,7 @@ function AppHeader({
           </span>
         )}
         <LanguageControl disabled={configurationMutationBusy} onStorageFailure={onStorageFailure} />
-        {showPolicy && (
-          <details className="policy-entry" data-testid="policy-entry">
-            <summary>{t('policy.entry')}</summary>
-            <PolicyDocument />
-          </details>
-        )}
+        {children}
       </div>
     </header>
   )
@@ -629,19 +630,17 @@ function clearGridPlayer(streamId: string, player: Player): void {
 function setGridPlaybackState(streamId: string, state: PlaybackState): void {
   grid.setState(current => {
     const playing = new Set(current.playback.playing)
-    if (state === 'playing') playing.add(streamId)
+    if (state === 'playing' || state === 'buffering') playing.add(streamId)
     else playing.delete(streamId)
     return { playback: { ...current.playback, playing } }
   })
 }
 
 function StreamPlayer({
-  onPointerEnter,
   stream,
   slotIndex,
   registry,
 }: {
-  onPointerEnter?: () => void
   stream: Configuration['streams'][string]
   slotIndex: number
   registry: ReturnType<typeof createPlayerRegistry>
@@ -711,7 +710,7 @@ function StreamPlayer({
 
   return (
     <div className="player-region">
-      <div className="player-host" data-testid={`player-host-${slotIndex + 1}`} onPointerEnter={onPointerEnter}>
+      <div className="player-host" data-testid={`player-host-${slotIndex + 1}`}>
         <div ref={hostRef} />
       </div>
       <p className={`player-status${error || autoplayBlocked ? ' player-status-error' : ''}`} role="status">
@@ -836,10 +835,8 @@ const collisionDetectionStrategy: CollisionDetection = args => {
 }
 
 function Workspace({
-  onConfigurationMutationBusyChange,
   onStorageFailure,
 }: {
-  onConfigurationMutationBusyChange: (busy: boolean) => void
   onStorageFailure: (notice: StorageNotice) => void
 }) {
   const currentStoredConfigurations = readStoredConfigurations()
@@ -870,7 +867,8 @@ function Workspace({
   const [performanceWarning, setPerformanceWarning] = useState(false)
   const [fullscreenTarget, setFullscreenTarget] = useState<FullscreenTarget>(null)
   const [fullscreenNotice, setFullscreenNotice] = useState<FullscreenNotice>(null)
-  const [toolbarVisible, setToolbarVisible] = useState(true)
+  const [toolbarVisible, setToolbarVisible] = useState(false)
+  const settingsButton = useRef<HTMLButtonElement>(null)
   const [editMode, setEditMode] = useState(true)
   const [importNotice, setImportNotice] = useState<string | null>(() => (
     initialShareInputInvalid ? t('workspace.shareInvalid') : null
@@ -884,7 +882,6 @@ function Workspace({
   const configurationMutationInFlight = useRef(false)
   const pendingVolume = useRef<number | null>(null)
   const pendingPerformanceWarningShown = useRef<boolean | null>(null)
-  const toolbarHideTimer = useRef<number | null>(null)
   const lastAudioSource = useRef<string | null>(null)
   const backupFileInputRef = useRef<HTMLInputElement>(null)
   const slotRefs = useRef<Record<number, HTMLElement | null>>({})
@@ -898,7 +895,6 @@ function Workspace({
 
   function setConfigurationBusy(busy: boolean): void {
     setConfigurationMutationBusy(busy)
-    onConfigurationMutationBusyChange(busy)
   }
 
   function displayConfigurations(
@@ -1538,43 +1534,10 @@ function Workspace({
     }
   }
 
-  function clearToolbarHideTimer(): void {
-    if (toolbarHideTimer.current === null) return
-    window.clearTimeout(toolbarHideTimer.current)
-    toolbarHideTimer.current = null
+  function toggleToolbar() {
+    if (toolbarVisible) settingsButton.current?.focus()
+    setToolbarVisible(visible => !visible)
   }
-
-  function scheduleToolbarHide(): void {
-    clearToolbarHideTimer()
-    toolbarHideTimer.current = window.setTimeout(() => {
-      toolbarHideTimer.current = null
-      setToolbarVisible(false)
-    }, 3000)
-  }
-
-  function revealToolbar(): void {
-    setToolbarVisible(true)
-    scheduleToolbarHide()
-  }
-
-  function toggleToolbar(): void {
-    if (toolbarVisible) {
-      clearToolbarHideTimer()
-      setToolbarVisible(false)
-      return
-    }
-    revealToolbar()
-  }
-
-  useEffect(() => {
-    scheduleToolbarHide()
-    const handleMouseMove = () => revealToolbar()
-    window.addEventListener('mousemove', handleMouseMove)
-    return () => {
-      window.removeEventListener('mousemove', handleMouseMove)
-      clearToolbarHideTimer()
-    }
-  }, [])
 
   useEffect(() => {
     if (playback.audioSource) lastAudioSource.current = playback.audioSource
@@ -1686,6 +1649,11 @@ function Workspace({
 
   useEffect(() => {
     function handleKeyDown(event: globalThis.KeyboardEvent): void {
+      if (event.key === 'Escape' && toolbarVisible && !document.fullscreenElement) {
+        event.preventDefault()
+        toggleToolbar()
+        return
+      }
       if (event.repeat || isTextEntryTarget(event.target) || event.altKey || event.ctrlKey || event.metaKey) return
 
       const digit = /^Digit([1-9])$/.exec(event.code)
@@ -1950,8 +1918,20 @@ function Workspace({
     })
   }
 
-  function pauseAll() {
-    grid.setState({ playback: pauseAllPlayback(grid.getState().playback) })
+  function togglePlayback() {
+    const current = grid.getState().playback
+    if (!current.playing.size) {
+      // Only issue play commands during the click. Player events confirm playback.
+      for (const player of current.players.values()) {
+        try {
+          player.play()
+        } catch {
+          // A failed embed must not prevent the other tiles from responding.
+        }
+      }
+      return
+    }
+    grid.setState({ playback: pauseAllPlayback(current) })
   }
 
   function changeVolume(value: string) {
@@ -1995,12 +1975,29 @@ function Workspace({
         : { gridTemplateColumns: `repeat(${config.layout.columns}, minmax(var(--slot-min-width), 1fr))` }
 
   return (
-    <main className="app-main" data-testid="workspace" onMouseMove={revealToolbar}>
-      <section
-        className={`toolbar${toolbarVisible ? '' : ' toolbar-hidden'}`}
-        aria-label={t('workspace.layoutSettings')}
+    <>
+    <AppHeader configurationMutationBusy={configurationMutationBusy} onStorageFailure={onStorageFailure}>
+      <button className="toolbar-action playback-toggle" type="button" onClick={togglePlayback}
+        disabled={!playback.players.size}
+        aria-label={t(playback.playing.size ? 'workspace.pauseAll' : 'workspace.playAll')}>
+        {playback.playing.size ? <Pause aria-hidden size={16} /> : <Play aria-hidden size={16} />}
+        <span>{t(playback.playing.size ? 'workspace.pauseAll' : 'workspace.playAll')}</span>
+      </button>
+      <button ref={settingsButton} type="button" className="toolbar-action settings-toggle"
+        data-testid="settings-toggle" aria-controls="settings" aria-expanded={toolbarVisible}
+        aria-label={t('workspace.settings')} title={t('workspace.settings')} onClick={toggleToolbar}>
+        <Settings aria-hidden size={19} />
+      </button>
+    </AppHeader>
+    <main className="app-main" data-testid="workspace">
+      <aside id="settings" className="toolbar" hidden={!toolbarVisible}
+        aria-label={t('workspace.settings')}
         data-testid="watch-toolbar"
       >
+        <div className="drawer-heading">
+          <strong>{t('workspace.settings')}</strong>
+          <button type="button" onClick={toggleToolbar} aria-label={t('workspace.closeSettings')}><X aria-hidden size={18} /></button>
+        </div>
         <div className="toolbar-section toolbar-section-config" aria-label={t('workspace.toolbarConfig')}>
           <div className="toolbar-section-title">
             <Settings2 aria-hidden="true" size={16} strokeWidth={1.8} />
@@ -2127,24 +2124,6 @@ function Workspace({
           </div>
         </div>
 
-        <div className="toolbar-section toolbar-section-playback" aria-label={t('workspace.toolbarPlayback')}>
-          <div className="toolbar-section-title">
-            <Pause aria-hidden="true" size={16} strokeWidth={1.8} />
-            <span>{t('workspace.toolbarPlayback')}</span>
-          </div>
-          <div className="playback-controls">
-            <button
-              type="button"
-              className="pause-all toolbar-action"
-              onClick={pauseAll}
-              disabled={playback.playing.size === 0}
-            >
-              <Pause aria-hidden="true" size={15} strokeWidth={1.8} />
-              <span>{t('workspace.pauseAll')}</span>
-            </button>
-          </div>
-        </div>
-
         <div className="toolbar-section toolbar-section-volume" aria-label={t('workspace.toolbarVolume')}>
           <div className="toolbar-section-title">
             <Volume2 aria-hidden="true" size={16} strokeWidth={1.8} />
@@ -2171,10 +2150,6 @@ function Workspace({
         </div>
 
         <div className="toolbar-section toolbar-section-edit" aria-label={t('workspace.toolbarEdit')}>
-          <div className="toolbar-section-title">
-            <Pencil aria-hidden="true" size={16} strokeWidth={1.8} />
-            <span>{t('workspace.toolbarEdit')}</span>
-          </div>
           <button
             type="button"
             className="toolbar-action"
@@ -2188,10 +2163,6 @@ function Workspace({
         </div>
 
         <div className="toolbar-section toolbar-section-share" aria-label={t('workspace.toolbarShare')}>
-          <div className="toolbar-section-title">
-            <Share2 aria-hidden="true" size={16} strokeWidth={1.8} />
-            <span>{t('workspace.toolbarShare')}</span>
-          </div>
           <button type="button" className="toolbar-action" data-testid="share-configuration" onClick={() => { void createShareLink() }}>
             <Share2 aria-hidden="true" size={15} strokeWidth={1.8} />
             <span>{t('workspace.toolbarShare')}</span>
@@ -2205,10 +2176,6 @@ function Workspace({
         </div>
 
         <div className="toolbar-section toolbar-section-fullscreen" aria-label={t('workspace.toolbarFullscreen')}>
-          <div className="toolbar-section-title">
-            <Maximize aria-hidden="true" size={16} strokeWidth={1.8} />
-            <span>{t('workspace.toolbarFullscreen')}</span>
-          </div>
           <button
             type="button"
             className="fullscreen-button toolbar-action"
@@ -2227,7 +2194,7 @@ function Workspace({
         <p className="toolbar-status" aria-live="polite">
           {t('workspace.streamCount', { count: streamCount })}{mode === 'fixed' ? t('workspace.fixedLimit', { count: MAX_FIXED_STREAMS }) : ''}
         </p>
-      </section>
+      </aside>
 
       {importNotice && <p className="import-notice" role="alert" data-testid="link-import-notice">{importNotice}</p>}
 
@@ -2324,7 +2291,7 @@ function Workspace({
                   <p className="slot-blocked-message">{t('workspace.blocked')}</p>
                 ) : (
                   <>
-                    {stream && <StreamPlayer onPointerEnter={revealToolbar} stream={stream} slotIndex={slotIndex} registry={playerRegistry} />}
+                    {stream && <StreamPlayer stream={stream} slotIndex={slotIndex} registry={playerRegistry} />}
                     <form className="slot-form" hidden={!editMode} onSubmit={event => submitSlot(event, slotIndex)}>
                       <label htmlFor={urlId}>{t('workspace.youtubeUrl')}</label>
                       <input
@@ -2386,6 +2353,13 @@ function Workspace({
         </section>
       )}
     </main>
+    <footer>
+      <details className="policy-entry" data-testid="policy-entry">
+        <summary>{t('policy.entry')}</summary>
+        <PolicyDocument />
+      </details>
+    </footer>
+    </>
   )
 }
 
@@ -2393,7 +2367,6 @@ function App() {
   const { i18n, t } = useTranslation()
   const [consent, setConsent] = useState<ConsentState | 'unknown'>(() => readStoredConsent() ?? 'unknown')
   const [storageNotice, setStorageNotice] = useState<StorageNotice | null>(initialStorageNotice)
-  const [configurationMutationBusy, setConfigurationMutationBusy] = useState(false)
   const language = activeLanguage(i18n.resolvedLanguage ?? i18n.language)
 
   useEffect(() => {
@@ -2408,11 +2381,7 @@ function App() {
 
   return (
     <div className="app-shell">
-      <AppHeader
-        configurationMutationBusy={configurationMutationBusy}
-        showPolicy={consent === 'granted'}
-        onStorageFailure={setStorageNotice}
-      />
+      {consent !== 'granted' && <AppHeader configurationMutationBusy={false} onStorageFailure={setStorageNotice} />}
       {storageNotice && (
         <div className="storage-notice" role="status">
           <span>
@@ -2437,7 +2406,6 @@ function App() {
       )}
       {consent === 'granted' ? (
         <Workspace
-          onConfigurationMutationBusyChange={setConfigurationMutationBusy}
           onStorageFailure={setStorageNotice}
         />
       ) : (

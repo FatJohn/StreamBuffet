@@ -10,7 +10,7 @@ StreamGrid 讓你在同一畫面排列並逐格播放 YouTube 影片與直播。
 
 ### 隱私政策
 
-**P1 開啟網站**　網站主機會收到提供頁面所需的連線請求，可能記錄 IP 位址與請求時間。本站只使用主機內建流量統計，不加裝分析程式。同意前，本站不會自動連線至 YouTube 或 Google 載入播放器或影片資料。若你點選外部政策連結，瀏覽器會連到該網站。
+**P1 開啟網站**　本站由 Cloudflare Pages 提供服務。Cloudflare 可能記錄 IP 位址與請求時間，保存期限依處理目的與法律義務而定。本站未加入流量分析程式。同意前，本站不會自動連線至 YouTube 或 Google 載入播放器或影片資料。若你點選外部政策連結，瀏覽器會連到該網站。
 
 **P2 載入與觀看**　StreamGrid 使用 YouTube API Services。同意後，即使尚未按播放，載入播放器時 YouTube 就會收到影片 ID 等資料，用來顯示標題與縮圖、檢查播放限制及防止濫用。播放時還會傳送觀看互動資料，用於個人化播放器。
 
@@ -22,7 +22,7 @@ Google 可能取得 IP 位址、瀏覽器資訊與來源網站。YouTube 等第�
 
 **P5 清除與撤回**　可在站內刪除個別配置。若要清除全部本機紀錄並撤回同意，請關閉本站所有分頁與視窗，在瀏覽器設定中清除此網站的網站資料。下次開啟須重新同意。這不會收回已分享的連結，也不會刪除備份、他人的副本或 YouTube 留存的資料。請到 YouTube 管理或刪除其留存的資料。
 
-**P6 聯絡方式**　隱私問題、申訴或刪除請求請洽 StreamGrid 維護者。［公開聯絡方式待補，發佈前必填］
+**P6 聯絡方式**　如有隱私問題、申訴或刪除請求，請透過 GitHub Issues 聯絡維護者。內容會公開，請勿張貼個人資料或敏感資訊。 [GitHub Issues](https://github.com/FatJohn/StreamGrid/issues)
 
 ### C 你的選擇
 
@@ -36,7 +36,7 @@ StreamGrid lets you arrange YouTube videos and live streams on one screen and st
 
 ### Privacy Policy
 
-**P1 Opening the site** The web host receives requests to serve the page and may log your IP address and request time. We use only the host’s built-in traffic statistics and add no analytics scripts. Before you agree, StreamGrid does not automatically contact YouTube or Google to load players or video data. Opening an external policy link connects your browser to that site.
+**P1 Opening the site** Cloudflare Pages hosts this site and may log your IP address and request time. Retention depends on the purpose of processing and legal obligations. We add no analytics scripts. Before you agree, StreamGrid does not automatically contact YouTube or Google to load players or video data. Opening an external policy link connects your browser to that site.
 
 **P2 Loading and watching** StreamGrid uses YouTube API Services. Once you agree, loading a player sends data such as the video ID to YouTube even before you press play. YouTube uses this data to show titles and thumbnails, check playback restrictions and prevent abuse. Playback sends additional interaction data to personalize the player.
 
@@ -48,7 +48,7 @@ Google may receive your IP address, browser information and referring site. Thir
 
 **P5 Clearing data and withdrawing consent** You can delete individual configurations in StreamGrid. To clear all local records and withdraw consent, close all StreamGrid tabs and windows and clear this site’s data in your browser settings. You’ll need to agree again on your next visit. This does not revoke shared links or delete backups, other people’s copies or data held by YouTube. Use YouTube to manage or delete data it holds.
 
-**P6 Contact** For privacy questions, complaints or deletion requests, contact the StreamGrid maintainer. [Public contact details required before publication]
+**P6 Contact** For privacy questions, complaints or deletion requests, contact the maintainer on GitHub Issues. Posts are public. Do not include personal or sensitive information. [GitHub Issues](https://github.com/FatJohn/StreamGrid/issues)
 
 ### C Your choice
 
