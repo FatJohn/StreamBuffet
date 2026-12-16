@@ -26,7 +26,7 @@ Google 可能取得 IP 位址、瀏覽器資訊與來源網站。YouTube 等第�
 
 ### C 你的選擇
 
-選「同意並繼續」表示你同意上述使用條款與隱私政策，並允許載入 YouTube 播放器。選「不同意」會停留在告知頁，無法使用觀看或配置功能。
+點選「開始使用」即表示你同意隱私政策，並允許載入 YouTube 播放器。選擇「暫不使用」時，播放器與配置功能不會載入。
 
 ## English
 
@@ -52,4 +52,4 @@ Google may receive your IP address, browser information and referring site. Thir
 
 ### C Your choice
 
-Select “Agree and continue” to accept these Terms of Use and Privacy Policy and allow YouTube players to load. Select “Decline” to stay on this page without access to viewing or configuration features.
+Selecting “Get started” means you agree to the Privacy Policy and allow YouTube players to load. If you select “Not now”, players and configuration features stay off.
