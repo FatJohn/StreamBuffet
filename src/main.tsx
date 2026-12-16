@@ -910,6 +910,7 @@ function Workspace({
   const [fullscreenTarget, setFullscreenTarget] = useState<FullscreenTarget>(null)
   const [fullscreenNotice, setFullscreenNotice] = useState<FullscreenNotice>(null)
   const [toolbarVisible, setToolbarVisible] = useState(false)
+  const policyDialog = useRef<HTMLDialogElement>(null)
   const settingsButton = useRef<HTMLButtonElement>(null)
   const [editMode, setEditMode] = useState(true)
   const editLabel = editMode ? t('workspace.hideEditing') : t('workspace.showEditing')
@@ -1692,6 +1693,7 @@ function Workspace({
 
   useEffect(() => {
     function handleKeyDown(event: globalThis.KeyboardEvent): void {
+      if (policyDialog.current?.open) return
       if (event.key === 'Escape' && document.querySelector('#shortcut-help:popover-open')) return
       if (event.key === 'Escape' && toolbarVisible && !document.fullscreenElement) {
         event.preventDefault()
@@ -2396,10 +2398,24 @@ function Workspace({
       )}
     </main>
     <footer>
-      <details className="policy-entry" data-testid="policy-entry">
-        <summary>{t('policy.entry')}</summary>
-        <PolicyDocument />
-      </details>
+      <button type="button" className="policy-trigger" data-testid="policy-entry"
+        aria-haspopup="dialog" onClick={() => policyDialog.current?.showModal()}>
+        {t('policy.entry')}
+      </button>
+      <dialog ref={policyDialog} className="policy-dialog" aria-labelledby="policy-title"
+        onClick={event => {
+          if (event.target === event.currentTarget) event.currentTarget.close()
+        }}>
+        <div className="policy-panel">
+          <div className="policy-heading">
+            <h2 id="policy-title">{t('policy.entry')}</h2>
+            <button type="button" aria-label={t('consent.dismissNotice')} onClick={() => policyDialog.current?.close()}>
+              <X size={20} aria-hidden />
+            </button>
+          </div>
+          <PolicyDocument />
+        </div>
+      </dialog>
     </footer>
     </>
   )
