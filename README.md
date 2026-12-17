@@ -7,6 +7,8 @@ StreamGrid 是可部署到靜態主機的 React/Vite 網站。建置產物位於
 
 ## 本機建置與預覽
 
+自架時，請將 `.env` 的 `VITE_SITE_URL` 改成網站的完整公開網址，包含部署子路徑，結尾不加斜線。例如 GitHub Pages 可設為 `https://<owner>.github.io/StreamGrid`。建置時會用它產生 canonical、Open Graph 網址與分享縮圖網址。所有分享連結共用同一張品牌圖。
+
 在乾淨 checkout 的專案根目錄執行：
 
 ```sh
