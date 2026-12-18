@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 160"><svg width="180" height="160" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 256">
+  <title>StreamBuffet</title>
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <path fill="#ff711c" stroke="#fff2d6" stroke-width="9" d="M57 90Q16 77 71 62Q133 29 201 40Q254 40 265 88Q269 105 254 102L220 91L127 124L160 205L254 180Q266 202 223 217Q189 228 151 226Q132 264 121 224L82 215Q40 244 56 207Q4 204 30 174Q-2 163 30 144Q0 119 43 110Q4 103 57 90Z"/>
+    <path fill="#141216" d="M258 97Q244 57 164 86C62 122 104 231 212 204Q247 194 257 175L221 174L221 107Z"/>
+    <path fill="#ff6862" d="M124 179Q135 145 164 165Q183 157 188 183L171 200Q140 197 124 179"/>
+    <g fill="#fff2d6">
+      <path d="M173 86Q193 113 205 80Q227 106 235 79Q211 72 173 86M180 201Q184 176 201 190Q211 169 225 192Q206 202 180 201"/>
+      <path d="M279 98l15-23 9 8-20 19M291 118l22-6 1 10-23 1M288 144l21 7-5 10-18-13"/>
+      <g stroke="#151216" stroke-width="6">
+        <circle cx="188" cy="41" r="36"/><circle cx="128" cy="58" r="39"/>
+      </g>
+    </g>
+    <g fill="#151216"><ellipse cx="207" cy="41" rx="14" ry="18"/><ellipse cx="148" cy="60" rx="15" ry="19"/></g>
+    <path fill="#75f5b6" stroke="#151216" stroke-width="6" d="M214 110Q214 99 225 104L277 135Q287 141 277 148L225 177Q214 183 214 171Z"/>
+  </g>
+</svg>
+<text x="190" y="111" font-family="Arial Rounded MT Bold,Arial,sans-serif" font-weight="bold" font-size="90" letter-spacing="-4" fill="#fff2d6">Stream<tspan fill="#ff711c">Buffet</tspan></text></svg>

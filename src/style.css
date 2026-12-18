@@ -69,9 +69,12 @@ select:focus-visible {
 }
 
 .brand-mark {
-  width: 1.25rem;
-  height: 1.25rem;
-  fill: #2dd4bf;
+  width: 2.5rem;
+  height: 2rem;
+}
+
+.brand-accent {
+  color: #ff781e;
 }
 
 .brand-subtitle,

@@ -1,13 +1,13 @@
-# StreamGrid
+# StreamBuffet
 
 讀者：自架者、前端開發與測試人員
 型別：入口
 
-StreamGrid 是可部署到靜態主機的 React/Vite 網站。建置產物位於 `dist/`，不需要後端、API Key 或自有網域；部署平台仍需要各自的帳號與寫入權限。
+StreamBuffet 是可部署到靜態主機的 React/Vite 網站。建置產物位於 `dist/`，不需要後端、API Key 或自有網域；部署平台仍需要各自的帳號與寫入權限。
 
 ## 本機建置與預覽
 
-自架時，請將 `.env` 的 `VITE_SITE_URL` 改成網站的完整公開網址，包含部署子路徑，結尾不加斜線。例如 GitHub Pages 可設為 `https://<owner>.github.io/StreamGrid`。建置時會用它產生 canonical、Open Graph 網址與分享縮圖網址。所有分享連結共用同一張品牌圖。
+自架時，請將 `.env` 的 `VITE_SITE_URL` 改成網站的完整公開網址，包含部署子路徑，結尾不加斜線。例如 GitHub Pages 可設為 `https://<owner>.github.io/StreamBuffet`。建置時會用它產生 canonical、Open Graph 網址與分享縮圖網址。所有分享連結共用同一張品牌圖。
 
 在乾淨 checkout 的專案根目錄執行：
 
@@ -27,9 +27,9 @@ pnpm exec vite preview --host 127.0.0.1 --port 4173
 - 根路徑：`http://127.0.0.1:4173/`
 - 帶 hash 的根路徑：`http://127.0.0.1:4173/#share`
 
-`pnpm test` 執行單元測試。`pnpm test:e2e` 會重建產物，分別以根路徑與 `/StreamGrid/` 啟動 preview 並檢查首頁。
+`pnpm test` 執行單元測試。`pnpm test:e2e` 會重建產物，分別以根路徑與 `/StreamBuffet/` 啟動 preview 並檢查首頁。
 
-若本機尚未安裝 Playwright 瀏覽器，先執行 `pnpm exec playwright install chromium`。部署完成後，再以平台網址檢查 `/`、`/StreamGrid/`、`/#share` 與 `/StreamGrid/#share`。帶 hash 的檢查只確認靜態入口可載入且資源沒有 404，不代表分享配置還原功能已完成。
+若本機尚未安裝 Playwright 瀏覽器，先執行 `pnpm exec playwright install chromium`。部署完成後，再以平台網址檢查 `/`、`/StreamBuffet/`、`/#share` 與 `/StreamBuffet/#share`。帶 hash 的檢查只確認靜態入口可載入且資源沒有 404，不代表分享配置還原功能已完成。
 
 ## 發佈路徑
 
