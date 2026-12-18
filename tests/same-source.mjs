@@ -32,7 +32,7 @@ function monitor(Player, host, options, videoId) {
   return player
 }
 
-const base = '/StreamGrid/'
+const base = '/StreamBuffet/'
 const serverOptions = { base, build: { outDir } }
 await build({
   ...serverOptions,

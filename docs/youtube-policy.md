@@ -1,4 +1,4 @@
-# StreamGrid 公開版六格觀看的 YouTube 政策查核
+# StreamBuffet 公開版六格觀看的 YouTube 政策查核
 讀者：產品、前端與測試人員
 型別：參考
 

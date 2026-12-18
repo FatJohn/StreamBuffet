@@ -183,7 +183,7 @@ const shareSnapshotSource: Configuration = {
 }
 const shareHash = encodeShareHash(shareSnapshotSource)
 
-for (const base of ['/', '/StreamGrid/']) {
+for (const base of ['/', '/StreamBuffet/']) {
   test(`${base} 載入本機靜態入口與安裝資產，不連第三方`, async ({ page, request }) => {
     const server = await preview({
       configFile: false,
@@ -202,7 +202,7 @@ for (const base of ['/', '/StreamGrid/']) {
       })
       await page.goto(url)
       await acceptConsent(page)
-      await expect(page.getByRole('heading', { name: 'StreamGrid' })).toBeVisible()
+      await expect(page.getByRole('heading', { name: 'StreamBuffet' })).toBeVisible()
       await expect(page.getByTestId('stream-grid')).toHaveCSS('display', 'grid')
       await expect(page.locator('header [data-testid=settings-toggle]')).toHaveAttribute('aria-expanded', 'false')
       await expect(page.locator('footer').getByTestId('policy-entry')).toBeVisible()
@@ -220,8 +220,8 @@ for (const base of ['/', '/StreamGrid/']) {
       expect(new URL(manifest.start_url, manifestUrl).pathname).toBe(base)
       expect(new URL(manifest.scope, manifestUrl).pathname).toBe(base)
       expect(manifest.icons).toEqual([
-        expect.objectContaining({ src: './icons/streamgrid-192.png', sizes: '192x192', type: 'image/png' }),
-        expect.objectContaining({ src: './icons/streamgrid-512.png', sizes: '512x512', type: 'image/png' }),
+        expect.objectContaining({ src: './icons/streambuffet-192.png', sizes: '192x192', type: 'image/png' }),
+        expect.objectContaining({ src: './icons/streambuffet-512.png', sizes: '512x512', type: 'image/png' }),
       ])
 
       const faviconResponse = await request.get(new URL('./favicon.svg', url).href)
@@ -1155,7 +1155,7 @@ test('語言偏好可保留，且同意後可重新查閱兩語政策', async ({
     await expect(dialog).toBeVisible()
     expect(await page.getByTestId('stream-grid').boundingBox()).toEqual(gridBox)
     await expect(dialog).toContainText('Posts are public.')
-    await expect(dialog.getByRole('link', { name: 'GitHub Issues' })).toHaveAttribute('href', 'https://github.com/FatJohn/StreamGrid/issues')
+    await expect(dialog.getByRole('link', { name: 'GitHub Issues' })).toHaveAttribute('href', 'https://github.com/FatJohn/StreamBuffet/issues')
     await dialog.getByRole('heading', { name: 'Privacy Policy', exact: true }).click()
     await page.keyboard.press('H')
     await expect(dialog).toBeVisible()
@@ -2856,7 +2856,7 @@ for (const count of [4, 6, 9]) {
     test.setTimeout(60000)
     await page.setViewportSize({ width: 1800, height: 1400 })
     await mockYouTubeIframeApi(page)
-    const base = '/StreamGrid/'
+    const base = '/StreamBuffet/'
     const server = await preview({ configFile: false, base, preview: { host: '127.0.0.1', port: 0 } })
     try {
       const url = new URL(base, server.resolvedUrls!.local[0]!).href
@@ -2967,7 +2967,7 @@ for (const count of [4, 6, 9]) {
 
 test('分享隱私：檢查 iframe 與瀏覽器送出的嵌入請求', async ({ page, browser }) => {
   const live = process.env.STREAMGRID_REAL_YOUTUBE === '1'
-  const base = '/StreamGrid/'
+  const base = '/StreamBuffet/'
   const server = await preview({ configFile: false, base, preview: { host: '127.0.0.1', port: 0 } })
   try {
     const url = new URL(base, server.resolvedUrls!.local[0]!)

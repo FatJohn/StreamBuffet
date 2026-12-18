@@ -499,7 +499,7 @@ function PolicyDocument() {
         <h3>{t('policy.p6Label')}</h3>
         <p>
           {t('policy.p6')}{' '}
-          <a href="https://github.com/FatJohn/StreamGrid/issues" target="_blank" rel="noreferrer">GitHub Issues</a>
+          <a href="https://github.com/FatJohn/StreamBuffet/issues" target="_blank" rel="noreferrer">GitHub Issues</a>
         </p>
       </section>
 
@@ -561,10 +561,8 @@ function AppHeader({
     <header className="app-header">
       <div>
         <h1 className="brand-title">
-          <svg aria-hidden="true" viewBox="0 0 20 20" className="brand-mark">
-            <path d="M0 0h9v9H0zM11 0h9v9h-9zM0 11h9v9H0zM11 11h9v9h-9z" />
-          </svg>
-          StreamGrid
+          <img className="brand-mark" src="./brand/streambuffet-mark.svg" alt="" />
+          <span>Stream<span className="brand-accent">Buffet</span></span>
         </h1>
         <p className="brand-subtitle">{t('brand.subtitle')}</p>
       </div>
