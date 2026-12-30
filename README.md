@@ -36,9 +36,9 @@ pnpm exec vite preview --host 127.0.0.1 --port 4173
 - 根路徑：`http://127.0.0.1:4173/`
 - 帶 hash 的根路徑：`http://127.0.0.1:4173/#share`
 
-`pnpm test` 執行單元測試。`pnpm test:e2e` 會重建產物，分別以根路徑與 `/StreamBuffet/` 啟動 preview 並檢查首頁。
+`pnpm test` 執行單元測試。`pnpm test:e2e` 會重建產物，分別以根路徑與 `/StreamBuffet/` 啟動 preview 並檢查首頁與分享、備份等流程。
 
-若本機尚未安裝 Playwright 瀏覽器，先執行 `pnpm exec playwright install chromium`。部署完成後，再以平台網址檢查 `/`、`/StreamBuffet/`、`/#share` 與 `/StreamBuffet/#share`。帶 hash 的檢查只確認靜態入口可載入且資源沒有 404，不代表分享配置還原功能已完成。
+若本機尚未安裝 Playwright 瀏覽器，先執行 `pnpm exec playwright install chromium`。部署完成後，再以平台網址檢查 `/`、`/StreamBuffet/`、`/#share` 與 `/StreamBuffet/#share`。帶 hash 的檢查只確認靜態入口可載入且資源沒有 404；分享與還原由 `pnpm test:e2e` 檢查。
 
 ## 發佈路徑
 
@@ -90,9 +90,9 @@ GitHub Pages 會以 `https://<owner>.github.io/<repository>/` 提供專案網站
 
 ## 發佈前必做
 
-[首次使用條款與隱私政策草稿](docs/first-use.md) 的繁中與英文 P6 仍是公開聯絡方式待補。發佈前必須：
+網站內的條款與隱私政策寫的是線上版的情況：主機是 Cloudflare Pages（P1），聯絡方式是這個 repository 的 GitHub Issues（P6）。自架時，發佈前必須：
 
-- 在兩語 P6 填入同一個真實、可公開使用的維護者聯絡方式。
-- 同步更新首次同意介面、政策入口與任何顯示聯絡方式的文案；本 README 不宣稱這些介面已完成。
-- 依選定主機的公開政策與帳戶設定，核實 P1 所述的存取紀錄項目、保存期限與流量統計方式。
+- 把 P6 換成自己可公開使用的聯絡方式，繁中與英文都要改。文案在 `src/i18n.ts`，連結在 `src/main.tsx`。
+- 依選定主機的公開政策與帳戶設定，核實並改寫 P1 所述的存取紀錄項目、保存期限與流量統計方式。
+- 同步更新 [首次使用條款與隱私政策草稿](docs/first-use.md) 的對應段落。
 - 重新檢查部署網址的根路徑或專案子路徑、帶 hash 的入口、靜態資源狀態碼，以及分析碼設定。
