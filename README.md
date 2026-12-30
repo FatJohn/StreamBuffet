@@ -92,7 +92,7 @@ GitHub Pages 會以 `https://<owner>.github.io/<repository>/` 提供專案網站
 
 網站內的條款與隱私政策寫的是線上版的情況：主機是 Cloudflare Pages（P1），聯絡方式是這個 repository 的 GitHub Issues（P6）。自架時，發佈前必須：
 
-- 把 P6 換成自己可公開使用的聯絡方式，繁中與英文都要改。文案在 `src/i18n.ts`，連結在 `src/main.tsx`。
+- 把 P6 換成自己可公開使用的聯絡方式，繁中與英文都要改。文案在 `src/i18n.ts`，連結在 `src/main.tsx`，`tests/start.spec.ts` 裡檢查這個連結的斷言也要跟著改。
 - 依選定主機的公開政策與帳戶設定，核實並改寫 P1 所述的存取紀錄項目、保存期限與流量統計方式。
 - 同步更新 [首次使用條款與隱私政策草稿](docs/first-use.md) 的對應段落。
 - 重新檢查部署網址的根路徑或專案子路徑、帶 hash 的入口、靜態資源狀態碼，以及分析碼設定。
