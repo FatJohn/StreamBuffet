@@ -1,9 +1,18 @@
 # StreamBuffet
 
-讀者：自架者、前端開發與測試人員
-型別：入口
+<!-- 型別：入口 -->
 
-StreamBuffet 是可部署到靜態主機的 React/Vite 網站。建置產物位於 `dist/`，不需要後端、API Key 或自有網域；部署平台仍需要各自的帳號與寫入權限。
+StreamBuffet 讓你在同一個瀏覽器分頁同時看多路 YouTube 直播，打開 <https://streambuffet.everbegin.net/> 就能用，不必註冊。
+
+**English:** StreamBuffet plays multiple YouTube live streams side by side in one browser tab. Arrange the tiles, pick which one you hear, and share the layout as a link. No sign-up needed; the interface is available in English and Traditional Chinese. Try it at <https://streambuffet.everbegin.net/>.
+
+[![StreamBuffet 以 2 × 2 版面同時排列四路 NASA 的 YouTube 影片](docs/images/grid.webp)](https://streambuffet.everbegin.net/)
+
+- 貼上 YouTube 網址加入畫面，拖曳調整位置；選主副版面時，可以指定哪一格放大。
+- 一次聽一格的聲音，點格內的喇叭切換。
+- 版面存在瀏覽器裡，可以用連結分享，或匯出成 JSON 備份。
+
+它是用 React 與 Vite 寫的靜態網站，也可以自己架一份。建置產物位於 `dist/`，不需要後端、API Key 或自有網域；部署平台仍需要各自的帳號與寫入權限。
 
 ## 本機建置與預覽
 
